@@ -327,13 +327,19 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
     private static class TestAccount implements IAccount {
         private static final long serialVersionUID = 1L;
         private final String homeAccountId;
+        private final String username;
 
         TestAccount() {
             this("home-account-id");
         }
 
         TestAccount(final String homeAccountId) {
+            this(homeAccountId, "taro@contoso.onmicrosoft.com");
+        }
+
+        TestAccount(final String homeAccountId, final String username) {
             this.homeAccountId = homeAccountId;
+            this.username = username;
         }
 
         @Override
@@ -348,7 +354,7 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
 
         @Override
         public String username() {
-            return "taro@contoso.onmicrosoft.com";
+            return username;
         }
 
         @Override
@@ -3435,7 +3441,7 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
         } catch (final SsoStateException e) {
             assertTrue(e.getMessage(), e.getMessage().startsWith(PARSE_FAILURE + "Unsupported token_type: "));
             assertFalse(e.getMessage(), e.getMessage().matches(LINE_BREAK));
-            assertFalse(e.getMessage(), e.getMessage().matches("(?s).*\\p{Cntrl}.*"));
+            assertFalse(e.getMessage(), e.getMessage().matches("(?s).*[\\p{Cc}\\p{Cf}\\u2028\\u2029].*"));
             assertTrue(e.getMessage(), e.getMessage().length() <= PARSE_FAILURE.length() + EntraIdAuthenticator.MAX_LOGGED_LENGTH + 3);
         }
     }
@@ -3576,6 +3582,15 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
         assertEquals("a b c d e f", EntraIdAuthenticator.sanitizeForLog("a\nb\rc\u0085d\u2028e\u2029f"));
         assertEquals("a b", EntraIdAuthenticator.sanitizeForLog("a\r\n\u2028\u0000b"));
         assertEquals("\u65e5\u672c\u8a9e", EntraIdAuthenticator.sanitizeForLog("\u65e5\u672c\u8a9e"));
+        // the C1 controls are control characters (Cc) too
+        assertEquals("a b c", EntraIdAuthenticator.sanitizeForLog("a\u009bb\u0080c"));
+        // a format character makes the line read differently from what it is: U+202E reverses the text after
+        // it, and a tag character is invisible and outside the BMP, so it has to be replaced whole
+        assertEquals("taro moc.osotnoc", EntraIdAuthenticator.sanitizeForLog("taro\u202Emoc.osotnoc"));
+        assertEquals("taro @contoso.com", EntraIdAuthenticator.sanitizeForLog("taro\uDB40\uDC41@contoso.com"));
+        assertEquals("a b c", EntraIdAuthenticator.sanitizeForLog("a\u200Bb\uFEFFc"));
+        // letters, combining marks and the no-break space are kept
+        assertEquals("jose\u0301 a\u00a0b", EntraIdAuthenticator.sanitizeForLog("jose\u0301 a\u00a0b"));
         final String atLimit = "x".repeat(EntraIdAuthenticator.MAX_LOGGED_LENGTH);
         assertEquals(atLimit, EntraIdAuthenticator.sanitizeForLog(atLimit));
         assertEquals(atLimit + "...", EntraIdAuthenticator.sanitizeForLog(atLimit + "y"));
@@ -3898,5 +3913,343 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
         assertNull(EntraIdAuthenticator.findRefusedRenewal(new java.util.concurrent.TimeoutException()));
         assertNull(EntraIdAuthenticator.findRefusedRenewal(new RuntimeException("invalid_grant")));
         assertNull(EntraIdAuthenticator.findRefusedRenewal(null));
+    }
+
+    // ===================================================================================
+    //                                                Control and format characters in the user name
+    //                                                ==============================================
+
+    /**
+     * Drives a callback of the caller's own session to the end, with Entra ID answering for an account of the given
+     * user name.
+     *
+     * @param username the user name of the account
+     * @param removed collects the accounts that are dropped from the token cache
+     * @return the credential, or null if the login was refused
+     */
+    private LoginCredential loginAs(final String username, final List<IAccount> removed) {
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        final IAccount account = new TestAccount("home-account-id", username);
+        final AtomicReference<String> nonce = new AtomicReference<>();
+        final EntraIdAuthenticator authenticator = new EntraIdAuthenticator() {
+            @Override
+            protected IAuthenticationResult getAccessToken(final AuthorizationCode authorizationCode, final String currentUri) {
+                return new TestAuthenticationResult(account, loginIdToken(nonce.get()));
+            }
+
+            @Override
+            protected void removeAccount(final IAccount account) {
+                removed.add(account);
+            }
+        };
+        try {
+            setEntraIdConfig(LOGIN_CLIENT_ID, "secret-1", LOGIN_TENANT_ID);
+            final MockletHttpServletRequest request = getMockRequest();
+            request.setMethod("GET");
+            final String url = authenticator.getAuthUrl(request);
+            nonce.set(URLDecoder.decode(url.replaceFirst("(?s).*&nonce=([^&]*).*", "$1"), StandardCharsets.UTF_8));
+            request.setParameter("state", URLDecoder.decode(url.replaceFirst("(?s).*[&?]state=([^&]*).*", "$1"), StandardCharsets.UTF_8));
+            request.setParameter("code", "authorization-code");
+            return authenticator.processAuthenticationData(request);
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    private static final String LOGIN_CLIENT_ID = "11111111-1111-1111-1111-111111111111";
+
+    private static final String LOGIN_TENANT_ID = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+
+    /**
+     * Builds an unsigned ID token that Entra ID would issue to {@link #LOGIN_CLIENT_ID} for a user of
+     * {@link #LOGIN_TENANT_ID}: the given nonce, and an audience, issuer, tenant and expiry that a check of the ID
+     * token accepts.
+     */
+    private String loginIdToken(final String nonce) {
+        final long now = System.currentTimeMillis() / 1000L;
+        final java.util.Base64.Encoder encoder = java.util.Base64.getUrlEncoder().withoutPadding();
+        final String claims = "{\"nonce\":\"" + nonce + "\",\"aud\":\"" + LOGIN_CLIENT_ID + "\",\"tid\":\"" + LOGIN_TENANT_ID
+                + "\",\"iss\":\"https://login.microsoftonline.com/" + LOGIN_TENANT_ID + "/v2.0\",\"iat\":" + now + ",\"nbf\":" + now
+                + ",\"exp\":" + (now + 3600) + "}";
+        return encoder.encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8)) + "."
+                + encoder.encodeToString(claims.getBytes(StandardCharsets.UTF_8)) + ".";
+    }
+
+    /** Logs in with the given user name and checks that the login is refused for the character of the kind named by code. */
+    private void assertUserNameRefused(final String username, final String kind, final String code) {
+        final List<IAccount> removed = new ArrayList<>();
+        final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdAuthenticator.class);
+        try {
+            assertNull(loginAs(username, removed));
+
+            final List<String> warnings = logs.warnings();
+            assertEquals(1, warnings.size(), String.valueOf(warnings));
+            final String warning = warnings.get(0);
+            assertTrue(warning.startsWith("The Entra ID user name contains the " + kind + " character " + code + " at position "), warning);
+            // the reason is named, the value is not repeated, and nothing in the line can break it or hide in it
+            assertFalse(warning.contains("contoso"), warning);
+            assertFalse(warning.contains("taro"), warning);
+            assertFalse(warning.matches("(?s).*[\\p{Cc}\\p{Cf}\\u2028\\u2029].*"), warning);
+            // the tokens of an account that is not let in do not stay in the shared cache
+            assertEquals(1, removed.size());
+            assertEquals(username, removed.get(0).username());
+        } finally {
+            logs.detach();
+        }
+    }
+
+    /** Logs in with the given user name and checks that it becomes the user name exactly, without a warning. */
+    private void assertUserNameKept(final String username) {
+        final List<IAccount> removed = new ArrayList<>();
+        final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdAuthenticator.class);
+        try {
+            final LoginCredential credential = loginAs(username, removed);
+
+            assertTrue(credential instanceof EntraIdCredential, String.valueOf(credential));
+            assertEquals(username, ((EntraIdCredential) credential).getUserId());
+            assertTrue(logs.warnings().isEmpty(), String.valueOf(logs.warnings()));
+            assertTrue(removed.isEmpty());
+        } finally {
+            logs.detach();
+        }
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithANewLine() {
+        assertUserNameRefused("ta\nro@contoso.onmicrosoft.com", "control", "U+000A");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithATrailingNewLine() {
+        assertUserNameRefused("taro@contoso.onmicrosoft.com\n", "control", "U+000A");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithATab() {
+        assertUserNameRefused("ta\tro@contoso.onmicrosoft.com", "control", "U+0009");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithACarriageReturn() {
+        assertUserNameRefused("ta\rro@contoso.onmicrosoft.com", "control", "U+000D");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithNul() {
+        assertUserNameRefused("ta\u0000ro@contoso.onmicrosoft.com", "control", "U+0000");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithANextLineCharacter() {
+        assertUserNameRefused("ta\u0085ro@contoso.onmicrosoft.com", "control", "U+0085");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithALineSeparator() {
+        assertUserNameRefused("ta\u2028ro@contoso.onmicrosoft.com", "control", "U+2028");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithAParagraphSeparator() {
+        assertUserNameRefused("ta\u2029ro@contoso.onmicrosoft.com", "control", "U+2029");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithARightToLeftOverride() {
+        assertUserNameRefused("taro\u202emoc.osotnoc@contoso.onmicrosoft.com", "format", "U+202E");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithAZeroWidthSpace() {
+        // the local part added as a permission for a member would carry it as well
+        assertUserNameRefused("ta\u200bro@contoso.onmicrosoft.com", "format", "U+200B");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithAByteOrderMark() {
+        assertUserNameRefused("\ufefftaro@contoso.onmicrosoft.com", "format", "U+FEFF");
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAUserNameWithATagCharacter() {
+        // U+E0041 is outside the BMP, so it arrives as a surrogate pair and is still judged as one character
+        assertUserNameRefused("taro\udb40\udc41@contoso.onmicrosoft.com", "format", "U+E0041");
+    }
+
+    @Test
+    public void test_processAuthenticationData_keepsAUserNameWithSpacesAndPunctuationExactly() {
+        assertUserNameKept("first last@contoso.onmicrosoft.com");
+        assertUserNameKept("o'brien+tag@contoso.onmicrosoft.com");
+    }
+
+    @Test
+    public void test_processAuthenticationData_keepsAGuestUserNameExactly() {
+        assertUserNameKept("taro_example.com#EXT#@contoso.onmicrosoft.com");
+    }
+
+    @Test
+    public void test_processAuthenticationData_keepsAUserNameWithLettersOfOtherScriptsExactly() {
+        assertUserNameKept("Zo\u00eb \u5c71\u7530@contoso.onmicrosoft.com");
+        assertUserNameKept("\u30e6\u30fc\u30b6\u30fc@contoso.onmicrosoft.com");
+        assertUserNameKept("jos\u00e9@contoso.onmicrosoft.com");
+        // e followed by U+0301 COMBINING ACUTE ACCENT is a mark (Mn), not a format character
+        assertUserNameKept("jose\u0301@contoso.onmicrosoft.com");
+    }
+
+    @Test
+    public void test_processAuthenticationData_keepsAUserNameWithANoBreakSpaceAndASupplementaryCharacterExactly() {
+        assertUserNameKept("a\u00a0b\ud83d\ude00@contoso.onmicrosoft.com");
+    }
+
+    @Test
+    public void test_describeControlCharacter_findsEveryControlAndSeparatorCharacter() {
+        for (final String bad : new String[] { "\u0000", "\u0001", "\t", "\n", "\r", "\u001f", "\u007f", "\u0085", "\u009f", "\u2028",
+                "\u2029" }) {
+            final String described = EntraIdAuthenticator.describeControlCharacter("ab" + bad + "cd");
+            assertEquals(String.format("the control character U+%04X at position 2 of 5", (int) bad.charAt(0)), described);
+        }
+        assertEquals("the control character U+000A at position 0 of 1", EntraIdAuthenticator.describeControlCharacter("\n"));
+        // after a supplementary character the position is that of the char in the string
+        assertEquals("the control character U+0009 at position 2 of 3", EntraIdAuthenticator.describeControlCharacter("\ud83d\ude00\t"));
+    }
+
+    @Test
+    public void test_describeControlCharacter_findsEveryFormatCharacter() {
+        // bidirectional embeddings, overrides and isolates, zero-width characters, word joiner, BOM, soft hyphen
+        for (final String bad : new String[] { "\u00ad", "\u200b", "\u200e", "\u202a", "\u202e", "\u2060", "\u2066", "\u2069", "\ufeff" }) {
+            final String described = EntraIdAuthenticator.describeControlCharacter("ab" + bad + "cd");
+            assertEquals(String.format("the format character U+%04X at position 2 of 5", (int) bad.charAt(0)), described);
+        }
+        // the tag characters are outside the BMP: they are judged by code point, not as two surrogate halves
+        assertEquals("the format character U+E0041 at position 2 of 6", EntraIdAuthenticator.describeControlCharacter("ab\udb40\udc41cd"));
+        assertEquals("the format character U+E0001 at position 0 of 2", EntraIdAuthenticator.describeControlCharacter("\udb40\udc01"));
+    }
+
+    @Test
+    public void test_describeControlCharacter_acceptsTheZeroWidthNonJoinerAndJoiner() {
+        // they are format characters (Cf), but part of the spelling of words: Persian "mi-khaham" with U+200C, a
+        // Devanagari conjunct shown half-formed with U+200D, and an emoji ZWJ sequence
+        for (final String name : new String[] { "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "\u0915\u094d\u200d\u0937",
+                "\ud83d\udc68\u200d\ud83d\udcbb", "a\u200cb\u200dc" }) {
+            assertNull(EntraIdAuthenticator.describeControlCharacter(name), name);
+        }
+        // the other zero-width characters are still refused
+        assertEquals("the format character U+200B at position 1 of 3", EntraIdAuthenticator.describeControlCharacter("a\u200bb"));
+        assertEquals("the format character U+2060 at position 1 of 3", EntraIdAuthenticator.describeControlCharacter("a\u2060b"));
+    }
+
+    @Test
+    public void test_processAuthenticationData_keepsAUserNameWithAZeroWidthNonJoinerOrJoinerExactly() {
+        // U+200C and U+200D are part of the spelling of words in scripts such as Persian and the Indic ones
+        assertUserNameKept("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645@contoso.onmicrosoft.com");
+        assertUserNameKept("\u0915\u094d\u200d\u0937@contoso.onmicrosoft.com");
+    }
+
+    @Test
+    public void test_describeControlCharacter_leavesOrdinaryNamesAlone() {
+        assertNull(EntraIdAuthenticator.describeControlCharacter(null));
+        assertNull(EntraIdAuthenticator.describeControlCharacter(""));
+        for (final String name : new String[] { "taro@contoso.onmicrosoft.com", "first last", "o'brien+tag@example.com",
+                "Zo\u00eb \u5c71\u7530", "a\u00a0b", "emoji\ud83d\ude00", "\u30e6\u30fc\u30b6\u30fc@example.jp", "jos\u00e9@example.com",
+                "jose\u0301@example.com", "taro_example.com#EXT#@contoso.onmicrosoft.com" }) {
+            assertNull(EntraIdAuthenticator.describeControlCharacter(name), name);
+        }
+    }
+
+    /** An account whose user name is the given one, as MSAL4J builds it from the ID token of a renewal. */
+    private static IAccount accountNamed(final String username) {
+        return new IAccount() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String homeAccountId() {
+                return "home-account-id";
+            }
+
+            @Override
+            public String environment() {
+                return "login.microsoftonline.com";
+            }
+
+            @Override
+            public String username() {
+                return username;
+            }
+
+            @Override
+            public Map<String, ITenantProfile> getTenantProfiles() {
+                return Collections.emptyMap();
+            }
+        };
+    }
+
+    /**
+     * Renews the tokens of a user logged in as {@code loginName} whose access token expires within the renewal margin;
+     * the renewal answers an account of the given user name. Returns the user after its refresh().
+     */
+    private EntraIdUser renewToUserName(final String loginName, final String username, final AtomicInteger acquisitions) {
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        ComponentUtil.register(new EntraIdAuthenticator() {
+            @Override
+            public void scheduleUpdateMemberOf(final EntraIdUser user) {
+                // keep Microsoft Graph out
+            }
+
+            @Override
+            public IAuthenticationResult refreshTokenSilently(final EntraIdUser user) {
+                acquisitions.incrementAndGet();
+                return new TestAuthenticationResult(accountNamed(username), new Date(Long.MAX_VALUE), "renewed-access-token");
+            }
+        }, EntraIdAuthenticator.class.getCanonicalName());
+        final EntraIdUser user = new EntraIdCredential(
+                new TestAuthenticationResult(accountNamed(loginName), new Date(System.currentTimeMillis() + 60_000L), "login-access-token"))
+                        .getUser();
+        user.refresh();
+        return user;
+    }
+
+    @Test
+    public void test_refresh_endsTheSessionWhenTheRenewedUserNameHasAControlOrFormatCharacter() {
+        for (final String username : new String[] { "taro\n@contoso.onmicrosoft.com", "taro\u202e@contoso.onmicrosoft.com",
+                "taro\u200b@contoso.onmicrosoft.com", "taro@contoso.onmicrosoft.com\u2028" }) {
+            final AtomicInteger acquisitions = new AtomicInteger();
+            final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdCredential.class);
+            try {
+                final EntraIdUser user = renewToUserName("taro@contoso.onmicrosoft.com", username, acquisitions);
+
+                assertTrue(user.isExpired());
+                assertEquals(1, acquisitions.get(), "isExpired() must not renew again once the session has ended");
+                assertEquals("taro@contoso.onmicrosoft.com", user.getName());
+                assertEquals("login-access-token", user.getAuthenticationResult().accessToken());
+                assertEquals(1, logs.warnings().size(), logs.warnings().toString());
+                final String warning = logs.warnings().get(0);
+                assertTrue(warning, warning.contains("The login session is ended."));
+                assertFalse(warning, warning.contains(username));
+                assertFalse(warning, warning.contains("renewed-access-token"));
+                assertFalse(warning, warning.matches(LINE_BREAK));
+            } finally {
+                logs.detach();
+            }
+        }
+    }
+
+    @Test
+    public void test_refresh_keepsTheSessionWhenTheRenewedUserNameIsUsable() {
+        // a user name, and one with a zero-width non-joiner, which the login accepts as well, renewed unchanged
+        for (final String username : new String[] { "taro@contoso.onmicrosoft.com",
+                "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645@contoso.onmicrosoft.com" }) {
+            final AtomicInteger acquisitions = new AtomicInteger();
+            final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdCredential.class);
+            try {
+                final EntraIdUser user = renewToUserName(username, username, acquisitions);
+
+                assertFalse(user.isExpired());
+                assertEquals("renewed-access-token", user.getAuthenticationResult().accessToken());
+                assertEquals(username, user.getName());
+                assertTrue(logs.warnings().isEmpty(), logs.warnings().toString());
+            } finally {
+                logs.detach();
+            }
+        }
     }
 }
