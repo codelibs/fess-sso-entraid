@@ -353,7 +353,17 @@ public class EntraIdCredential implements LoginCredential, FessCredential {
             try {
                 final EntraIdAuthenticator authenticator = ComponentUtil.getComponent(EntraIdAuthenticator.class);
                 final IAuthenticationResult newResult = authenticator.refreshTokenSilently(this);
-                if (newResult != null && newResult.expiresOnDate().getTime() >= currentTime) {
+                if (newResult != null && newResult.account() != null && newResult.expiresOnDate().getTime() >= currentTime) {
+                    // Checked before it replaces authResult, so that a refused result never names this user. Ending
+                    // the session works as for a renewal Entra ID refused: isExpired() answers true from now on.
+                    final String refusal = authenticator.checkRenewedIdToken(this, newResult);
+                    if (refusal != null) {
+                        applyRenewalThrottle(currentTime);
+                        renewalRefused = true;
+                        logger.warn("The renewed tokens of {} were refused: {} The login session is ended.", getName(),
+                                EntraIdAuthenticator.sanitizeForLog(refusal));
+                        return !expired;
+                    }
                     // MSAL4J rounds its own buffer down to whole seconds, so for up to a second
                     // either side of REFRESH_MARGIN it hands back the token it already had.
                     // Re-reading the directory for a token that did not change would put the
@@ -375,7 +385,9 @@ public class EntraIdCredential implements LoginCredential, FessCredential {
                 // handle the login, and a token endpoint that could not be asked all arrive here
                 // rather than in the catch below. A result that is itself already expired is
                 // treated the same way: keeping it would leave nothing to renew from and no record
-                // that the renewal has to be held off.
+                // that the renewal has to be held off. So is one without an account, which MSAL4J
+                // makes of an answer that carried no ID token: it names no user, so it would leave
+                // getName() nothing to read, and the session keeps the identity of the login.
                 applyRenewalThrottle(currentTime);
                 logger.warn("Silent authentication returned no usable access token for {}. expired={}. Next attempt in {} seconds.",
                         getName(), expired, RENEWAL_THROTTLE_INTERVAL / 1000L);

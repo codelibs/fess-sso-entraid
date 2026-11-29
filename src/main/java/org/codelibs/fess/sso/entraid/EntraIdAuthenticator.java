@@ -31,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -935,6 +936,60 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
 
     private static SsoStateException refuseIdToken(final String reason) {
         return new SsoStateException("The ID token was refused: " + reason + ".");
+    }
+
+    /**
+     * Checks the result of a silent renewal before it replaces the one a user holds, and answers why it is refused.
+     *
+     * <p>The result has to be of the account the session logged in with: the same home account id (the object id and
+     * the tenant of the user) and the same user name, which is the Fess user name. That holds for every result, so the
+     * user name of a session cannot change at a renewal.</p>
+     *
+     * <p>A result that MSAL4J received from the token endpoint carries a new ID token, which is checked like the one of
+     * the login: its {@code oid} claim is the object id the session holds, and its claims pass
+     * {@link #validateIdTokenClaims(JWTClaimsSet, long)}. There is no nonce to check: a renewal sends none. A result
+     * that MSAL4J took from its cache carries the ID token it received before, which was checked then, and whose
+     * {@code exp} may lie before that of the access token it comes with, so its claims are not checked again.</p>
+     *
+     * @param user The user whose tokens were renewed, still holding the result of the login or of the last renewal.
+     * @param renewed The result of the silent renewal, with an account.
+     * @return null if the result may replace the one the user holds, or why it may not, which carries no value of the
+     *         tokens.
+     */
+    protected String checkRenewedIdToken(final EntraIdUser user, final IAuthenticationResult renewed) {
+        final IAccount current = user.getAuthenticationResult().account();
+        final IAccount account = renewed.account();
+        if (!Objects.equals(current.homeAccountId(), account.homeAccountId())) {
+            return "The renewed tokens are of another account than the one the session logged in with.";
+        }
+        if (!Objects.equals(current.username(), account.username())) {
+            return "The user name of the renewed tokens is not the one the session logged in with.";
+        }
+        if (renewed.metadata() == null || renewed.metadata().tokenSource() != com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER) {
+            return null;
+        }
+        final JWTClaimsSet claims;
+        try {
+            claims = JWTParser.parse(renewed.idToken()).getJWTClaimsSet();
+        } catch (final Exception e) {
+            return "The renewed ID token could not be read.";
+        }
+        if (claims == null) {
+            return "The renewed ID token could not be read.";
+        }
+        // The object id is read from the field when the user knows it, so that a user restored without one does not
+        // log the warning of getObjectId about an ID token it never held.
+        final String objectId =
+                user.objectId != null || user.getAuthenticationResult().idToken() == null ? user.objectId : user.getObjectId();
+        if (objectId != null && !objectId.equals(claims.getClaim("oid"))) {
+            return "The oid claim of the renewed ID token is not the object id the session logged in with.";
+        }
+        try {
+            validateIdTokenClaims(claims, ComponentUtil.getSystemHelper().getCurrentTimeAsLong() / 1000L);
+        } catch (final SsoStateException e) {
+            return e.getMessage();
+        }
+        return null;
     }
 
     /**

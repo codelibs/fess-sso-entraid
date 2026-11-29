@@ -2976,6 +2976,226 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
         }
     }
 
+    /** The object id of the user of the renewal tests, as the oid claim of its ID tokens carries it. */
+    private static final String RENEWAL_OID = "3f7a1c9e-0b52-4d18-9a6c-2e5b8d41f0aa";
+
+    /** The claims of an ID token that Entra ID issues at a renewal: those of the login, without a nonce. */
+    private static JWTClaimsSet.Builder renewedIdTokenClaims() {
+        return validIdTokenClaims().claim("nonce", null).claim("oid", RENEWAL_OID);
+    }
+
+    /** The account of a result of a silent renewal, which MSAL4J builds from the ID token of the answer. */
+    private static IAccount renewalAccount(final String username, final String homeAccountId) {
+        return new IAccount() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String homeAccountId() {
+                return homeAccountId;
+            }
+
+            @Override
+            public String environment() {
+                return "login.microsoftonline.com";
+            }
+
+            @Override
+            public String username() {
+                return username;
+            }
+
+            @Override
+            public Map<String, ITenantProfile> getTenantProfiles() {
+                return Collections.emptyMap();
+            }
+        };
+    }
+
+    /** A result of a silent renewal that came from the given source, with a new access token valid for an hour. */
+    private static IAuthenticationResult renewalResult(final IAccount account, final String idToken,
+            final com.microsoft.aad.msal4j.TokenSource source) {
+        return new TestAuthenticationResult(account, new Date((NOW + 3600) * 1000L), "renewed-access-token", idToken) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public com.microsoft.aad.msal4j.AuthenticationResultMetadata metadata() {
+                return com.microsoft.aad.msal4j.AuthenticationResultMetadata.builder().tokenSource(source).build();
+            }
+        };
+    }
+
+    /**
+     * A user logged in with an ID token of {@link #RENEWAL_OID} whose access token expires within the renewal margin,
+     * so that its next refresh() asks the authenticator, which answers the given result.
+     */
+    private EntraIdUser userRenewingTo(final IAuthenticationResult renewed, final AtomicInteger acquisitions,
+            final AtomicInteger scheduled) {
+        ComponentUtil.register(new SystemHelper() {
+            @Override
+            public long getCurrentTimeAsLong() {
+                return NOW * 1000L;
+            }
+        }, "systemHelper");
+        ComponentUtil.register(new EntraIdAuthenticator() {
+            @Override
+            public void scheduleUpdateMemberOf(final EntraIdUser user) {
+                scheduled.incrementAndGet();
+            }
+
+            @Override
+            public IAuthenticationResult refreshTokenSilently(final EntraIdUser user) {
+                acquisitions.incrementAndGet();
+                return renewed;
+            }
+        }, EntraIdAuthenticator.class.getCanonicalName());
+        final EntraIdUser user = new EntraIdCredential(new TestAuthenticationResult(new TestAccount(), new Date(NOW * 1000L + 60_000L),
+                "login-access-token", idToken(renewedIdTokenClaims().claim("nonce", "expected-nonce").build()))).getUser();
+        scheduled.set(0);
+        return user;
+    }
+
+    /** Asserts that the renewal ends the session with one warning that carries none of the given values. */
+    private void assertRenewalEndsTheSession(final IAuthenticationResult renewed, final String... values) {
+        final AtomicInteger acquisitions = new AtomicInteger();
+        final AtomicInteger scheduled = new AtomicInteger();
+        final EntraIdUser user = userRenewingTo(renewed, acquisitions, scheduled);
+        final IAuthenticationResult login = user.getAuthenticationResult();
+        final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdCredential.class);
+        try {
+            user.refresh();
+
+            assertTrue(user.isExpired());
+            assertEquals(1, acquisitions.get(), "isExpired() must not renew again once the session has ended");
+            assertSame(login, user.getAuthenticationResult());
+            assertEquals("taro@contoso.onmicrosoft.com", user.getName());
+            assertEquals(0, scheduled.get());
+            assertEquals(1, logs.warnings().size(), logs.warnings().toString());
+            final String warning = logs.warnings().get(0);
+            assertTrue(warning, warning.contains("The login session is ended."));
+            assertFalse(warning, warning.contains("renewed-access-token"));
+            assertFalse(warning, warning.contains(renewed.idToken()));
+            for (final String value : values) {
+                assertFalse(warning, warning.contains(value));
+            }
+        } finally {
+            logs.detach();
+        }
+    }
+
+    @Test
+    public void test_refresh_keepsTheSessionWhenTheRenewedIdTokenIsValid() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final IAuthenticationResult renewed = renewalResult(new TestAccount(), idToken(renewedIdTokenClaims().build()),
+                    com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER);
+            final AtomicInteger acquisitions = new AtomicInteger();
+            final AtomicInteger scheduled = new AtomicInteger();
+            final EntraIdUser user = userRenewingTo(renewed, acquisitions, scheduled);
+            final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdCredential.class);
+            try {
+                assertTrue(user.refresh());
+
+                assertSame(renewed, user.getAuthenticationResult());
+                assertEquals(1, scheduled.get());
+                assertFalse(user.isExpired());
+                assertTrue(logs.warnings().isEmpty(), logs.warnings().toString());
+            } finally {
+                logs.detach();
+            }
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_refresh_endsTheSessionWhenTheRenewedIdTokenIsRefused() {
+        // The checks of the login, without the nonce, which a renewal does not send.
+        final List<JWTClaimsSet> refused = List.of(renewedIdTokenClaims().audience("22222222-2222-2222-2222-222222222222").build(),
+                renewedIdTokenClaims().issuer("https://login.microsoftonline.com/" + OTHER_TENANT_ID + "/v2.0")
+                        .claim("tid", OTHER_TENANT_ID)
+                        .build(),
+                renewedIdTokenClaims().issuer("https://login.microsoftonline.com/" + OTHER_TENANT_ID + "/v2.0").build(),
+                renewedIdTokenClaims().expirationTime(new Date((NOW - 3600) * 1000L)).build(),
+                renewedIdTokenClaims().notBeforeTime(new Date((NOW + 3600) * 1000L)).build(),
+                renewedIdTokenClaims().audience(List.of(CLIENT_ID, "22222222-2222-2222-2222-222222222222")).build());
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            for (final JWTClaimsSet claims : refused) {
+                assertRenewalEndsTheSession(
+                        renewalResult(new TestAccount(), idToken(claims), com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER),
+                        OTHER_TENANT_ID, "22222222-2222-2222-2222-222222222222");
+            }
+            assertRenewalEndsTheSession(
+                    renewalResult(new TestAccount(), "not-an-id-token", com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER));
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_refresh_endsTheSessionWhenTheRenewedTokensAreOfAnotherUser() {
+        // The user name of the session is the Fess user name; it must not change at a renewal.
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            assertRenewalEndsTheSession(renewalResult(renewalAccount("hanako@contoso.onmicrosoft.com", "home-account-id"),
+                    idToken(renewedIdTokenClaims().build()), com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER), "hanako");
+            assertRenewalEndsTheSession(
+                    renewalResult(renewalAccount("taro@contoso.onmicrosoft.com", "another-home-account-id"),
+                            idToken(renewedIdTokenClaims().build()), com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER),
+                    "another-home-account-id");
+            assertRenewalEndsTheSession(renewalResult(new TestAccount(),
+                    idToken(renewedIdTokenClaims().claim("oid", "0b5a1c9e-0000-4d18-9a6c-2e5b8d41f0aa").build()),
+                    com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER), "0b5a1c9e-0000-4d18-9a6c-2e5b8d41f0aa", RENEWAL_OID);
+            // A result MSAL4J took from its cache is held to the account of the login too.
+            assertRenewalEndsTheSession(renewalResult(renewalAccount("hanako@contoso.onmicrosoft.com", "home-account-id"),
+                    idToken(renewedIdTokenClaims().build()), com.microsoft.aad.msal4j.TokenSource.CACHE), "hanako");
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_refresh_doesNotCheckTheClaimsOfAnIdTokenFromTheCacheAgain() {
+        // MSAL4J hands back the access token it holds together with the ID token it received with it, whose exp can lie
+        // before that of the access token. It was checked when it was received.
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final IAuthenticationResult cached =
+                    renewalResult(new TestAccount(), idToken(renewedIdTokenClaims().expirationTime(new Date((NOW - 600) * 1000L)).build()),
+                            com.microsoft.aad.msal4j.TokenSource.CACHE);
+            final EntraIdUser user = userRenewingTo(cached, new AtomicInteger(), new AtomicInteger());
+
+            assertTrue(user.refresh());
+
+            assertSame(cached, user.getAuthenticationResult());
+            assertFalse(user.isExpired());
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_refresh_keepsTheIdentityOfTheLoginWhenTheRenewalCarriesNoIdToken() {
+        // MSAL4J builds the account of a result from the ID token of the answer, so an answer without one has no account.
+        // Adopting it would leave getName() nothing to read; it is not used, and the session keeps the login's identity.
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final IAuthenticationResult accountless = renewalResult(null, null, com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER);
+            final AtomicInteger acquisitions = new AtomicInteger();
+            final EntraIdUser user = userRenewingTo(accountless, acquisitions, new AtomicInteger());
+            final IAuthenticationResult login = user.getAuthenticationResult();
+
+            user.refresh();
+
+            assertSame(login, user.getAuthenticationResult());
+            assertEquals("taro@contoso.onmicrosoft.com", user.getName());
+            assertFalse(user.isExpired());
+            assertEquals(1, acquisitions.get(), "the next attempt waits for the throttle");
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
     @Test
     public void test_getAuthority_fallsBackWhenTheLegacyKeyIsPresentButBlank() {
         // getSystemProperty returns the default only when the key is absent, so an aad.authority
