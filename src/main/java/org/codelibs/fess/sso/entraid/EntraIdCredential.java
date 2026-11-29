@@ -18,6 +18,7 @@ package org.codelibs.fess.sso.entraid;
 import static org.codelibs.core.stream.StreamUtil.stream;
 
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -579,6 +580,67 @@ public class EntraIdCredential implements LoginCredential, FessCredential {
          */
         public synchronized void resetPermissions() {
             this.permissions = null;
+        }
+
+        /**
+         * Takes over the result of the membership resolution of a user that is this user, when this one is the copy a
+         * session store restored while the resolution was running.
+         *
+         * <p>The resolution writes into the instance that scheduled it. When another request of the session refreshed
+         * the session from the store in the meantime, the session holds a restored copy instead. The copy is the same
+         * account (same user name and home account id), so it takes the groups, the roles, whether the account is a
+         * member, and the state. Only a copy that is still {@code PENDING}, or that holds {@code FAILED} where this
+         * result is {@code RESOLVED}, takes it. A copy that already took this result (it holds the same arrays) matches
+         * again; one that settled by itself with an equal result does not.</p>
+         *
+         * @param resolved The user whose resolution ended with {@code RESOLVED} or {@code FAILED}.
+         * @return true if this user is {@code resolved} or now holds its result, false if it is another user or is
+         *         settled otherwise.
+         */
+        public boolean takeResolutionOf(final EntraIdUser resolved) {
+            if (this == resolved) {
+                return true;
+            }
+            // The state first, then the memberships: the resolution writes the memberships before the state, so a
+            // state that is seen here comes with its memberships.
+            final PermissionState resolvedState = resolved.getPermissionState();
+            if (resolvedState == PermissionState.PENDING || !isSameAccount(resolved)) {
+                return false;
+            }
+            final String[] resolvedGroups;
+            final String[] resolvedRoles;
+            final Boolean resolvedMember;
+            synchronized (resolved) {
+                resolvedGroups = resolved.groups;
+                resolvedRoles = resolved.roles;
+                resolvedMember = resolved.member;
+            }
+            final PermissionState state = permissionState;
+            if (state == PermissionState.PENDING || state == PermissionState.FAILED && resolvedState == PermissionState.RESOLVED) {
+                // The memberships first, as everywhere: a reader that sees the state must not see the ones it replaced.
+                synchronized (this) {
+                    groups = resolvedGroups;
+                    roles = resolvedRoles;
+                    if (resolvedMember != null) {
+                        member = resolvedMember;
+                    }
+                    permissions = null;
+                }
+                if (resolved.isResolutionCompleted()) {
+                    markResolutionCompleted();
+                }
+                permissionState = resolvedState;
+                return true;
+            }
+            return groups == resolvedGroups && roles == resolvedRoles && state == resolvedState;
+        }
+
+        private boolean isSameAccount(final EntraIdUser other) {
+            final IAccount account = authResult.account();
+            final IAccount otherAccount = other.authResult.account();
+            return account != null && otherAccount != null && account.username() != null
+                    && account.username().equals(otherAccount.username())
+                    && Objects.equals(account.homeAccountId(), otherAccount.homeAccountId());
         }
     }
 }

@@ -20,16 +20,20 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
+import org.codelibs.fess.entity.FessUser.PermissionState;
 import org.codelibs.fess.helper.ActivityHelper;
 import org.codelibs.fess.helper.SystemHelper;
 import org.codelibs.fess.mylasta.action.FessUserBean;
+import org.codelibs.fess.session.SessionStore;
 import org.codelibs.fess.sso.entraid.EntraIdCredential.EntraIdUser;
 import org.codelibs.fess.unit.LogCapturingAppender;
 import org.codelibs.fess.unit.UnitFessTestCase;
@@ -808,5 +812,239 @@ public class EntraIdUserPermissionTest extends UnitFessTestCase {
         } finally {
             logs.detach();
         }
+    }
+
+    /**
+     * Registers a session store that records the predicates it is asked to write sessions for, and an activity helper
+     * that does nothing, which updateMemberOf calls at the end.
+     */
+    private List<Predicate<Object>> registerSessionStore() {
+        final List<Predicate<Object>> predicates = new CopyOnWriteArrayList<>();
+        ComponentUtil.register(new SessionStore() {
+            @Override
+            public void persistHolding(final Predicate<Object> holds) {
+                predicates.add(holds);
+            }
+        }, "sessionStore");
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        ComponentUtil.register(new ActivityHelper() {
+            @Override
+            public void permissionChanged(final OptionalThing<FessUserBean> user) {
+                // no-op
+            }
+        }, "activityHelper");
+        return predicates;
+    }
+
+    /**
+     * Puts back a session store that writes nothing: outside the web application it is not in use.
+     */
+    private void unregisterSessionStore() {
+        ComponentUtil.register(new SessionStore(), "sessionStore");
+    }
+
+    /**
+     * An authenticator whose membership lookup answers with the given group, and whose user type lookup answers "not
+     * a member", without reaching Microsoft Graph.
+     */
+    private static EntraIdAuthenticator resolvingAuthenticator(final String group, final boolean resolved) {
+        return new EntraIdAuthenticator() {
+            @Override
+            protected boolean processDirectMemberOf(final EntraIdUser user, final List<String> groupList, final List<String> roleList,
+                    final List<String> groupIdsForParentLookup, final String url) {
+                if (resolved) {
+                    groupList.add(group);
+                }
+                return resolved;
+            }
+
+            @Override
+            protected Boolean processUserType(final EntraIdUser user, final String url) {
+                return Boolean.FALSE;
+            }
+        };
+    }
+
+    /**
+     * A user restored from the shared session, the way EntraIdSessionSerializers builds it.
+     */
+    private static EntraIdUser restoredUser(final String username, final String homeAccountId, final PermissionState state,
+            final String... groups) {
+        final EntraIdUser user = new EntraIdUser(new EntraIdSessionSerializers.RestoredAuthenticationResult(
+                new EntraIdSessionSerializers.RestoredAccount(username, homeAccountId, "login.microsoftonline.com"),
+                new Date(Long.MAX_VALUE)), OBJECT_ID);
+        user.setGroups(groups);
+        user.setRoles(new String[0]);
+        user.setPermissionState(state);
+        user.markResolutionCompleted();
+        return user;
+    }
+
+    @Test
+    public void test_updateMemberOf_writesTheSessionOnceTheMembershipsAreSettled() {
+        // A PENDING user is not written to the session store, so the session reaches the other nodes only when
+        // something writes it after the resolution. A request does at its end, but the resolution is not part of one.
+        final List<Predicate<Object>> predicates = registerSessionStore();
+        try {
+            final EntraIdUser user = newUser();
+            assertEquals(PermissionState.PENDING, user.getPermissionState());
+
+            resolvingAuthenticator("resolved-group", true).updateMemberOf(user);
+
+            assertEquals(PermissionState.RESOLVED, user.getPermissionState());
+            assertEquals(1, predicates.size());
+            final Predicate<Object> holds = predicates.get(0);
+            assertTrue(holds.test(new FessUserBean(user)));
+            assertFalse(holds.test(user), "only the user bean is a session attribute that holds the user");
+            assertFalse(holds.test("not a user bean"));
+            assertFalse(
+                    holds.test(
+                            new FessUserBean(restoredUser("hanako@contoso.onmicrosoft.com", "home-account-id", PermissionState.PENDING))),
+                    "another account must not be written");
+        } finally {
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
+    public void test_updateMemberOf_writesTheSessionOfAFirstResolutionThatFailed() {
+        // FAILED is written too, so that the other nodes do not wait for a result that is not coming.
+        final List<Predicate<Object>> predicates = registerSessionStore();
+        try {
+            final EntraIdUser user = newUser();
+
+            resolvingAuthenticator("resolved-group", false).updateMemberOf(user);
+
+            assertEquals(PermissionState.FAILED, user.getPermissionState());
+            assertEquals(1, predicates.size());
+            assertTrue(predicates.get(0).test(new FessUserBean(user)));
+        } finally {
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
+    public void test_updateMemberOf_doesNotWriteTheSessionWhenAReResolutionKeepsWhatItHad() {
+        // Nothing changed: the memberships and the state the user logged in with are kept.
+        final List<Predicate<Object>> predicates = registerSessionStore();
+        try {
+            final EntraIdUser user = newUser();
+            resolvingAuthenticator("resolved-group", true).updateMemberOf(user);
+            predicates.clear();
+
+            resolvingAuthenticator("resolved-group", false).updateMemberOf(user);
+
+            assertEquals(PermissionState.RESOLVED, user.getPermissionState());
+            assertTrue(predicates.isEmpty(), "a re-resolution that kept the memberships must not write the session");
+        } finally {
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
+    public void test_persistSession_swallowsAFailureOfTheSessionStore() {
+        ComponentUtil.register(new SessionStore() {
+            @Override
+            public void persistHolding(final Predicate<Object> holds) {
+                throw new IllegalStateException("the store is down");
+            }
+        }, "sessionStore");
+        final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdAuthenticator.class);
+        try {
+            final EntraIdUser user = newUser();
+            resolvingAuthenticator("resolved-group", true).persistSession(user);
+            assertEquals(1, logs.warnings().size(), logs.warnings().toString());
+        } finally {
+            logs.detach();
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
+    public void test_scheduleUpdateMemberOf_writesTheSessionWhenTheBackstopMarksTheUserFailed() throws Exception {
+        final List<Predicate<Object>> predicates = registerSessionStore();
+        try {
+            final EntraIdUser user = newUser();
+            new EntraIdAuthenticator() {
+                @Override
+                public void updateMemberOf(final EntraIdUser user) {
+                    throw new RuntimeException("boom");
+                }
+            }.scheduleUpdateMemberOf(user);
+
+            final long deadline = System.currentTimeMillis() + 10_000L;
+            while (predicates.isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(100L);
+            }
+
+            assertEquals(PermissionState.FAILED, user.getPermissionState());
+            assertEquals(1, predicates.size());
+            assertTrue(predicates.get(0).test(new FessUserBean(user)));
+        } finally {
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
+    public void test_takeResolutionOf_bringsARestoredCopyThatFailedUpToDate() {
+        // The session was refreshed from the store while the resolution ran: it holds a copy, not the instance the
+        // resolution wrote into.
+        registerSessionStore();
+        try {
+            final EntraIdUser user = newUser();
+            resolvingAuthenticator("resolved-group", true).updateMemberOf(user);
+            final EntraIdUser copy = restoredUser("taro@contoso.onmicrosoft.com", "home-account-id", PermissionState.FAILED, "old-group");
+            final String[] stalePermissions = copy.getPermissions();
+            assertTrue(Arrays.toString(stalePermissions).contains("old-group"), Arrays.toString(stalePermissions));
+
+            assertTrue(copy.takeResolutionOf(user));
+
+            assertEquals(PermissionState.RESOLVED, copy.getPermissionState());
+            assertSame(user.getGroupNames(), copy.getGroupNames());
+            assertSame(user.getRoleNames(), copy.getRoleNames());
+            assertTrue(copy.isResolutionCompleted());
+            assertTrue(Arrays.toString(copy.getPermissions()).contains("resolved-group"), Arrays.toString(copy.getPermissions()));
+            assertFalse(Arrays.toString(copy.getPermissions()).contains("old-group"), Arrays.toString(copy.getPermissions()));
+            // asked again after the session store read the session once more
+            assertTrue(copy.takeResolutionOf(user));
+        } finally {
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
+    public void test_takeResolutionOf_leavesACopyThatSettledOtherwiseAlone() {
+        registerSessionStore();
+        try {
+            final EntraIdUser user = newUser();
+            resolvingAuthenticator("resolved-group", true).updateMemberOf(user);
+
+            final EntraIdUser settled =
+                    restoredUser("taro@contoso.onmicrosoft.com", "home-account-id", PermissionState.RESOLVED, "other-group");
+            assertFalse(settled.takeResolutionOf(user));
+            assertEquals("other-group", settled.getGroupNames()[0]);
+
+            final EntraIdUser otherHome =
+                    restoredUser("taro@contoso.onmicrosoft.com", "another-home-account-id", PermissionState.FAILED, "old-group");
+            assertFalse(otherHome.takeResolutionOf(user));
+            assertEquals(PermissionState.FAILED, otherHome.getPermissionState());
+
+            final EntraIdUser otherName =
+                    restoredUser("hanako@contoso.onmicrosoft.com", "home-account-id", PermissionState.FAILED, "old-group");
+            assertFalse(otherName.takeResolutionOf(user));
+            assertEquals(PermissionState.FAILED, otherName.getPermissionState());
+        } finally {
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
+    public void test_takeResolutionOf_takesNothingFromAUserThatIsStillPending() {
+        final EntraIdUser pending = newUser();
+        final EntraIdUser copy = restoredUser("taro@contoso.onmicrosoft.com", "home-account-id", PermissionState.FAILED, "old-group");
+
+        assertFalse(copy.takeResolutionOf(pending));
+        assertEquals(PermissionState.FAILED, copy.getPermissionState());
+        assertEquals("old-group", copy.getGroupNames()[0]);
     }
 }

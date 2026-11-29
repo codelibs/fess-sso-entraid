@@ -305,6 +305,30 @@ public class EntraIdSessionSerializersTest extends UnitFessTestCase {
     }
 
     @Test
+    public void test_user_restoredFailedCopyTakesALaterResolvedResult() {
+        // The one restored copy a resolution can meet: a FAILED user (PENDING is never written) that a
+        // session refreshed from the store while a second resolution ran. Its account comes back with
+        // the same user name and home account id, so it takes the RESOLVED result.
+        registerHelpers();
+        final Probe serializer = newSerializer();
+        final EntraIdUser failed = newResolvedUser(PermissionState.FAILED);
+
+        final byte[] bytes = serializer.toBytes(attributes(ATTRIBUTE, new FessUserBean(failed)));
+        final EntraIdUser restored = (EntraIdUser) ((FessUserBean) serializer.fromBytes(bytes).get(ATTRIBUTE)).getFessUser();
+        assertEquals(PermissionState.FAILED, restored.getPermissionState());
+
+        final EntraIdUser resolved = newResolvedUser(PermissionState.RESOLVED);
+        resolved.setGroups(new String[] { "group-c" });
+        resolved.setRoles(new String[] { "role-c" });
+        assertTrue(restored.takeResolutionOf(resolved));
+        assertEquals(PermissionState.RESOLVED, restored.getPermissionState());
+        assertEquals(Arrays.asList(resolved.getGroupNames()), Arrays.asList(restored.getGroupNames()));
+        assertEquals(Arrays.asList(resolved.getRoleNames()), Arrays.asList(restored.getRoleNames()));
+        // Taken once, it matches again.
+        assertTrue(restored.takeResolutionOf(resolved));
+    }
+
+    @Test
     public void test_user_layoutWithoutTheMemberFlagIsRefused() {
         // Layout 1 carried no member flag. Reading it as layout 2 would misread the end of the
         // bytes, so it is refused, and the session store drops the user: they log in again.
