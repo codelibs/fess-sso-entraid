@@ -359,6 +359,18 @@ public class EntraIdCredential implements LoginCredential, FessCredential {
                     // Re-reading the directory for a token that did not change would put the
                     // per-request Graph call straight back.
                     final boolean renewed = !newResult.accessToken().equals(authResult.accessToken());
+                    // The user name of the renewed account becomes the user name of the session, so it is held to
+                    // the check of the login. A name that is refused ends the session the way a renewal Entra ID
+                    // refused ends it; the warning names the character, never the name.
+                    final String unusable = EntraIdAuthenticator
+                            .describeControlCharacter(newResult.account() != null ? newResult.account().username() : null);
+                    if (unusable != null) {
+                        applyRenewalThrottle(currentTime);
+                        renewalRefused = true;
+                        logger.warn("The user name of the renewed tokens of {} contains {}. The login session is ended.", getName(),
+                                unusable);
+                        return !expired;
+                    }
                     authResult = newResult;
                     if (renewed) {
                         // Scheduled, not called: this runs on a request thread, and updateMemberOf

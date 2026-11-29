@@ -4155,4 +4155,101 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
             assertNull(EntraIdAuthenticator.describeControlCharacter(name), name);
         }
     }
+
+    /** An account whose user name is the given one, as MSAL4J builds it from the ID token of a renewal. */
+    private static IAccount accountNamed(final String username) {
+        return new IAccount() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String homeAccountId() {
+                return "home-account-id";
+            }
+
+            @Override
+            public String environment() {
+                return "login.microsoftonline.com";
+            }
+
+            @Override
+            public String username() {
+                return username;
+            }
+
+            @Override
+            public Map<String, ITenantProfile> getTenantProfiles() {
+                return Collections.emptyMap();
+            }
+        };
+    }
+
+    /**
+     * Renews the tokens of a user logged in as {@code loginName} whose access token expires within the renewal margin;
+     * the renewal answers an account of the given user name. Returns the user after its refresh().
+     */
+    private EntraIdUser renewToUserName(final String loginName, final String username, final AtomicInteger acquisitions) {
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        ComponentUtil.register(new EntraIdAuthenticator() {
+            @Override
+            public void scheduleUpdateMemberOf(final EntraIdUser user) {
+                // keep Microsoft Graph out
+            }
+
+            @Override
+            public IAuthenticationResult refreshTokenSilently(final EntraIdUser user) {
+                acquisitions.incrementAndGet();
+                return new TestAuthenticationResult(accountNamed(username), new Date(Long.MAX_VALUE), "renewed-access-token");
+            }
+        }, EntraIdAuthenticator.class.getCanonicalName());
+        final EntraIdUser user = new EntraIdCredential(
+                new TestAuthenticationResult(accountNamed(loginName), new Date(System.currentTimeMillis() + 60_000L), "login-access-token"))
+                        .getUser();
+        user.refresh();
+        return user;
+    }
+
+    @Test
+    public void test_refresh_endsTheSessionWhenTheRenewedUserNameHasAControlOrFormatCharacter() {
+        for (final String username : new String[] { "taro\n@contoso.onmicrosoft.com", "taro\u202e@contoso.onmicrosoft.com",
+                "taro\u200b@contoso.onmicrosoft.com", "taro@contoso.onmicrosoft.com\u2028" }) {
+            final AtomicInteger acquisitions = new AtomicInteger();
+            final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdCredential.class);
+            try {
+                final EntraIdUser user = renewToUserName("taro@contoso.onmicrosoft.com", username, acquisitions);
+
+                assertTrue(user.isExpired());
+                assertEquals(1, acquisitions.get(), "isExpired() must not renew again once the session has ended");
+                assertEquals("taro@contoso.onmicrosoft.com", user.getName());
+                assertEquals("login-access-token", user.getAuthenticationResult().accessToken());
+                assertEquals(1, logs.warnings().size(), logs.warnings().toString());
+                final String warning = logs.warnings().get(0);
+                assertTrue(warning, warning.contains("The login session is ended."));
+                assertFalse(warning, warning.contains(username));
+                assertFalse(warning, warning.contains("renewed-access-token"));
+                assertFalse(warning, warning.matches(LINE_BREAK));
+            } finally {
+                logs.detach();
+            }
+        }
+    }
+
+    @Test
+    public void test_refresh_keepsTheSessionWhenTheRenewedUserNameIsUsable() {
+        // a user name, and one with a zero-width non-joiner, which the login accepts as well, renewed unchanged
+        for (final String username : new String[] { "taro@contoso.onmicrosoft.com",
+                "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645@contoso.onmicrosoft.com" }) {
+            final AtomicInteger acquisitions = new AtomicInteger();
+            final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdCredential.class);
+            try {
+                final EntraIdUser user = renewToUserName(username, username, acquisitions);
+
+                assertFalse(user.isExpired());
+                assertEquals("renewed-access-token", user.getAuthenticationResult().accessToken());
+                assertEquals(username, user.getName());
+                assertTrue(logs.warnings().isEmpty(), logs.warnings().toString());
+            } finally {
+                logs.detach();
+            }
+        }
+    }
 }
