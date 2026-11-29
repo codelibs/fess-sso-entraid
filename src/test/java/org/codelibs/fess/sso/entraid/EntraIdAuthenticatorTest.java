@@ -3746,8 +3746,7 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
         try {
             final SsoStateException e = org.junit.jupiter.api.Assertions.assertThrows(SsoStateException.class,
                     () -> authenticator.getAccessToken(new AuthorizationCode("junk-code"), "http://localhost:8080/sso/"));
-            assertTrue(e.getMessage(), e.getMessage().startsWith("Failed to get a token: MSAL4J could not parse the ID token: "));
-            assertTrue(e.getMessage(), e.getMessage().contains("MsalJsonParsingException - "));
+            assertEquals("Failed to get a token: MSAL4J could not parse the ID token (MsalJsonParsingException).", e.getMessage());
             assertFalse(e.getMessage(), e.getMessage().matches(LINE_BREAK));
             assertFalse(e.getMessage(), e.getMessage().contains("taro"));
             assertFalse(e.getMessage(), e.getMessage().contains("ACCESS-TOKEN-VALUE"));

@@ -991,8 +991,8 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
                 if (logger.isDebugEnabled()) {
                     logger.debug("MSAL4J could not parse the ID token of Entra ID.", e);
                 }
-                throw new SsoStateException("Failed to get a token: MSAL4J could not parse the ID token: "
-                        + unparsable.getClass().getSimpleName() + " - " + sanitizeForLog(unparsable.getMessage()), e);
+                throw new SsoStateException(
+                        "Failed to get a token: MSAL4J could not parse the ID token (" + unparsable.getClass().getSimpleName() + ").", e);
             }
             throw new SsoLoginException("Failed to get a token.", e);
         }
