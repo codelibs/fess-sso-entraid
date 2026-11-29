@@ -56,6 +56,7 @@ import org.codelibs.fess.exception.SsoLoginException;
 import org.codelibs.fess.exception.SsoStateException;
 import org.codelibs.fess.mylasta.action.FessUserBean;
 import org.codelibs.fess.mylasta.direction.FessConfig;
+import org.codelibs.fess.session.SessionStore;
 import org.codelibs.fess.sso.SsoAuthenticator;
 import org.codelibs.fess.sso.entraid.EntraIdCredential.EntraIdUser;
 import org.codelibs.fess.util.ComponentUtil;
@@ -231,6 +232,9 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
 
     /** Base URL of the Microsoft Graph v1.0 endpoint. */
     protected static final String GRAPH_V1_URL = "https://graph.microsoft.com/v1.0";
+
+    /** The name of the component of Fess that writes HTTP sessions to the session store. */
+    protected static final String SESSION_STORE = "sessionStore";
 
     /**
      * Scopes requested at the v2.0 authorization endpoint. msal4j already prepends
@@ -1297,6 +1301,8 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
         // re-resolution and must keep them rather than fall back to the defaults alone.
         user.markResolutionCompleted();
 
+        persistSession(user);
+
         ComponentUtil.getActivityHelper().permissionChanged(OptionalThing.of(new FessUserBean(user)));
 
         if (logger.isDebugEnabled()) {
@@ -1548,9 +1554,38 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
                         System.currentTimeMillis() - startTime, e);
                 if (user.getPermissionState() == PermissionState.PENDING) {
                     user.setPermissionState(PermissionState.FAILED);
+                    persistSession(user);
                 }
             }
         }, 0, false);
+    }
+
+    /**
+     * Writes the sessions that hold the user to the session store, if one is in use.
+     *
+     * <p>The memberships are resolved on a background thread after the login, and a session is written at the end
+     * of a request, which this task is not part of. A user whose memberships are still {@code PENDING} is not
+     * written at all (see {@code EntraIdSessionSerializers}), so without this the other nodes see the session as
+     * not logged in until a later request of the session comes back to this node. {@code FAILED} is written too, so
+     * that the other nodes do not wait for a result that is not coming. Failures are logged and swallowed: the user
+     * has the memberships on this node either way.</p>
+     *
+     * <p>A session that was refreshed from the store while the resolution ran holds a restored copy of the user, not
+     * the instance the resolution wrote into, so the sessions are found by the user and the copy is given the
+     * result, see {@link EntraIdUser#takeResolutionOf(EntraIdUser)}.</p>
+     *
+     * @param user the user whose permission state was just settled
+     */
+    protected void persistSession(final EntraIdUser user) {
+        try {
+            if (ComponentUtil.hasComponent(SESSION_STORE)) {
+                ComponentUtil.<SessionStore> getComponent(SESSION_STORE)
+                        .persistHolding(value -> value instanceof final FessUserBean bean
+                                && bean.getFessUser() instanceof final EntraIdUser held && held.takeResolutionOf(user));
+            }
+        } catch (final Exception e) {
+            logger.warn("Failed to write the session of {} to the session store.", user.getName(), e);
+        }
     }
 
     /**
