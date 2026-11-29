@@ -78,6 +78,7 @@ import com.microsoft.aad.msal4j.ConfidentialClientApplication;
 import com.microsoft.aad.msal4j.IAccount;
 import com.microsoft.aad.msal4j.IAuthenticationResult;
 import com.microsoft.aad.msal4j.MsalInteractionRequiredException;
+import com.microsoft.aad.msal4j.MsalJsonParsingException;
 import com.microsoft.aad.msal4j.MsalServiceException;
 import com.microsoft.aad.msal4j.RefreshTokenParameters;
 import com.microsoft.aad.msal4j.SilentParameters;
@@ -1224,6 +1225,18 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
                         "Failed to get a token: " + sanitizeForLog(rejection.errorCode()) + " - " + sanitizeForLog(rejection.getMessage()),
                         e);
             }
+            final MsalJsonParsingException unparsable = findUnparsableIdToken(e);
+            if (unparsable != null) {
+                // The token endpoint answered, but MSAL4J could not parse the ID token it sent: one whose aud is an
+                // array, for example, which MSAL4J reads as a string only. That is a diagnostic of what the identity
+                // provider sent rather than a fault of this server, and the login is refused either way, so the stack
+                // trace is logged at DEBUG only and SsoAction logs the SsoStateException as one line naming the cause.
+                if (logger.isDebugEnabled()) {
+                    logger.debug("MSAL4J could not parse the ID token of Entra ID.", e);
+                }
+                throw new SsoStateException(
+                        "Failed to get a token: MSAL4J could not parse the ID token (" + unparsable.getClass().getSimpleName() + ").", e);
+            }
             throw new SsoLoginException("Failed to get a token.", e);
         }
     }
@@ -1245,6 +1258,37 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
     protected MsalServiceException findRejectedGrant(final Throwable e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (t instanceof final MsalServiceException m && "invalid_grant".equals(m.errorCode())) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /** The class of MSAL4J whose method {@link #ID_TOKEN_PARSER_METHOD} parses the ID token of a token response. */
+    private static final String ID_TOKEN_PARSER_CLASS = "com.microsoft.aad.msal4j.JsonHelper";
+
+    /** The method of MSAL4J that parses the ID token of a token response, see {@link #findUnparsableIdToken(Throwable)}. */
+    private static final String ID_TOKEN_PARSER_METHOD = "createIdTokenFromEncodedTokenString";
+
+    /**
+     * Finds the {@link MsalJsonParsingException} that MSAL4J throws when it cannot parse the ID token of an answer of
+     * the token endpoint, in the cause chain of a failed token request. MSAL4J 1.26.0 throws it for an ID token whose
+     * {@code aud} claim is an array, because it reads that claim as a string only.
+     *
+     * <p>Only a parse of the ID token is matched, told by the MSAL4J method that parses it, so that the other answers
+     * MSAL4J cannot parse keep their stack trace: an error answer whose body is not JSON is a
+     * {@code MsalJsonParsingException} too, and a successful answer whose body is not JSON is a
+     * {@code MsalClientException}. Should a later MSAL4J rename that method, nothing is matched and the failure keeps
+     * its stack trace as before.</p>
+     *
+     * @param e The failure of the token request.
+     * @return The parsing exception, or null when the failure is anything else.
+     */
+    protected static MsalJsonParsingException findUnparsableIdToken(final Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof final MsalJsonParsingException m && Arrays.stream(m.getStackTrace())
+                    .anyMatch(frame -> ID_TOKEN_PARSER_METHOD.equals(frame.getMethodName())
+                            && ID_TOKEN_PARSER_CLASS.equals(frame.getClassName()))) {
                 return m;
             }
         }
