@@ -41,7 +41,7 @@ Then configure the application registered in Entra ID:
 
 | Key | Value |
 | --- | --- |
-| `entraid.tenant` | the tenant, for example `contoso.onmicrosoft.com` (required) |
+| `entraid.tenant` | the tenant, for example `contoso.onmicrosoft.com` (required); with the tenant ID (a GUID), the `tid` claim of every ID token has to be that tenant |
 | `entraid.client.id` | the application (client) ID (required) |
 | `entraid.client.secret` | the client secret value (required) |
 | `entraid.reply.url` | the redirect URI; the request URL is used when blank |

@@ -33,6 +33,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,6 +74,8 @@ import com.microsoft.aad.msal4j.ConfidentialClientApplication;
 import com.microsoft.aad.msal4j.IAccount;
 import com.microsoft.aad.msal4j.IAuthenticationResult;
 import com.microsoft.aad.msal4j.ITenantProfile;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.PlainJWT;
 import com.nimbusds.oauth2.sdk.AuthorizationCode;
 import com.nimbusds.oauth2.sdk.id.State;
 import com.nimbusds.oauth2.sdk.token.BearerAccessToken;
@@ -2639,6 +2642,338 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
         final java.util.Base64.Encoder encoder = java.util.Base64.getUrlEncoder().withoutPadding();
         return encoder.encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8)) + "."
                 + encoder.encodeToString(("{\"nonce\":\"" + nonce + "\"}").getBytes(StandardCharsets.UTF_8)) + ".";
+    }
+
+    private static final String CLIENT_ID = "11111111-1111-1111-1111-111111111111";
+
+    private static final String TENANT_ID = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+
+    private static final String OTHER_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+
+    /** The current time of the ID token tests, in seconds since the epoch. */
+    private static final long NOW = 1_800_000_000L;
+
+    /** The claims of an ID token that Entra ID issues to this client for a user of {@link #TENANT_ID}. */
+    private static JWTClaimsSet.Builder validIdTokenClaims() {
+        return new JWTClaimsSet.Builder().issuer("https://login.microsoftonline.com/" + TENANT_ID + "/v2.0")
+                .audience(CLIENT_ID)
+                .claim("tid", TENANT_ID)
+                .claim("nonce", "expected-nonce")
+                .subject("subject")
+                .issueTime(new Date((NOW - 10) * 1000L))
+                .notBeforeTime(new Date((NOW - 10) * 1000L))
+                .expirationTime(new Date((NOW + 3600) * 1000L));
+    }
+
+    /** Asserts that the claims are refused with a message naming the reason and none of the given token values. */
+    private void assertIdTokenRefused(final EntraIdAuthenticator authenticator, final JWTClaimsSet claims, final String reason,
+            final String... tokenValues) {
+        try {
+            authenticator.validateIdTokenClaims(claims, NOW);
+            fail("expected SsoStateException: " + reason);
+        } catch (final SsoStateException e) {
+            assertTrue(e.getMessage(), e.getMessage().startsWith("The ID token was refused: "));
+            assertTrue(e.getMessage(), e.getMessage().contains(reason));
+            for (final String value : tokenValues) {
+                assertFalse(e.getMessage(), e.getMessage().contains(value));
+            }
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_acceptsATokenOfTheConfiguredTenantId() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            new EntraIdAuthenticator().validateIdTokenClaims(validIdTokenClaims().build(), NOW);
+            // The tenant ID is compared without regard to case, and with the slashes getAuthorityUrl tolerates.
+            setEntraIdConfig(CLIENT_ID, "secret-1", "/" + TENANT_ID.toUpperCase(Locale.ROOT) + "/");
+            new EntraIdAuthenticator().validateIdTokenClaims(validIdTokenClaims().build(), NOW);
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_acceptsATokenWhoseIssuerAgreesWithItsTenantForADomainOrMultiTenantAuthority() {
+        // tid is always a GUID, so a tenant configured by name cannot be compared with it.
+        try {
+            for (final String tenant : List.of("contoso.onmicrosoft.com", "common", "organizations")) {
+                setEntraIdConfig(CLIENT_ID, "secret-1", tenant);
+                new EntraIdAuthenticator().validateIdTokenClaims(validIdTokenClaims().build(), NOW);
+                new EntraIdAuthenticator()
+                        .validateIdTokenClaims(validIdTokenClaims().issuer("https://login.microsoftonline.com/" + OTHER_TENANT_ID + "/v2.0")
+                                .claim("tid", OTHER_TENANT_ID)
+                                .build(), NOW);
+            }
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_acceptsSeveralAudiencesWithTheClientAsAuthorizedParty() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            new EntraIdAuthenticator().validateIdTokenClaims(
+                    validIdTokenClaims().audience(List.of(CLIENT_ID, "other-audience")).claim("azp", CLIENT_ID).build(), NOW);
+            new EntraIdAuthenticator().validateIdTokenClaims(validIdTokenClaims().audience(List.of(CLIENT_ID)).build(), NOW);
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_refusesATokenForAnotherClient() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+            final String otherClient = "22222222-2222-2222-2222-222222222222";
+            assertIdTokenRefused(authenticator, validIdTokenClaims().audience(otherClient).build(), "aud claim", otherClient);
+            assertIdTokenRefused(authenticator, validIdTokenClaims().audience((String) null).build(), "aud claim");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().audience(List.of(CLIENT_ID, otherClient)).build(),
+                    "several audiences but no azp claim");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().claim("azp", otherClient).build(), "azp claim", otherClient);
+
+            // Without a configured client ID nothing matches, not even an empty audience.
+            setEntraIdConfig("", "secret-1", TENANT_ID);
+            assertIdTokenRefused(new EntraIdAuthenticator(), validIdTokenClaims().audience("").build(), "aud claim");
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_refusesATokenOfAnotherTenant() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+            final String otherIssuer = "https://login.microsoftonline.com/" + OTHER_TENANT_ID + "/v2.0";
+            // Consistent with itself, but issued by a tenant other than the configured one.
+            assertIdTokenRefused(authenticator, validIdTokenClaims().issuer(otherIssuer).claim("tid", OTHER_TENANT_ID).build(),
+                    "tid claim is not the tenant configured in entraid.tenant", OTHER_TENANT_ID);
+            // An issuer of another tenant than the token names.
+            assertIdTokenRefused(authenticator, validIdTokenClaims().issuer(otherIssuer).build(), "iss claim", OTHER_TENANT_ID);
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_refusesAnIssuerThatIsNotTheTenantsV2Issuer() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", "contoso.onmicrosoft.com");
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+            for (final String issuer : List.of("https://login.microsoftonline.com/" + OTHER_TENANT_ID + "/v2.0",
+                    "http://login.microsoftonline.com/" + TENANT_ID + "/v2.0", "https://sts.windows.net/" + TENANT_ID + "/",
+                    "https://login.microsoftonline.com/" + TENANT_ID + "/v2.0?x=y", "https:///" + TENANT_ID + "/v2.0", "not a uri")) {
+                assertIdTokenRefused(authenticator, validIdTokenClaims().issuer(issuer).build(), "iss claim", issuer);
+            }
+            assertIdTokenRefused(authenticator, validIdTokenClaims().issuer(null).build(), "iss claim");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().claim("iss", 42).build(), "iss claim");
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_refusesATokenWithoutAUsableTenantId() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", "common");
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+            assertIdTokenRefused(authenticator, validIdTokenClaims().claim("tid", null).build(), "no valid tid claim");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().claim("tid", "").build(), "no valid tid claim");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().claim("tid", 42).build(), "no valid tid claim");
+            // A tid with a slash could otherwise make up the whole path of a foreign issuer.
+            assertIdTokenRefused(authenticator,
+                    validIdTokenClaims().issuer("https://login.microsoftonline.com/a/b/v2.0").claim("tid", "a/b").build(),
+                    "no valid tid claim");
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_allowsAClockSkewOfFiveMinutes() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+            assertEquals(300L, EntraIdAuthenticator.CLOCK_SKEW_SECONDS);
+            final Date justInside = new Date((NOW - 299) * 1000L);
+            authenticator.validateIdTokenClaims(validIdTokenClaims().expirationTime(justInside).build(), NOW);
+            final Date futureInside = new Date((NOW + 300) * 1000L);
+            authenticator.validateIdTokenClaims(validIdTokenClaims().issueTime(futureInside).notBeforeTime(futureInside).build(), NOW);
+            // iat and nbf are optional; exp is not.
+            authenticator.validateIdTokenClaims(validIdTokenClaims().issueTime(null).notBeforeTime(null).build(), NOW);
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_refusesAnExpiredOrNotYetValidToken() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+            assertIdTokenRefused(authenticator, validIdTokenClaims().expirationTime(new Date((NOW - 3600) * 1000L)).build(),
+                    "exp claim is in the past");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().expirationTime(new Date((NOW - 300) * 1000L)).build(),
+                    "exp claim is in the past");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().expirationTime(null).build(), "no exp claim");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().issueTime(new Date((NOW + 301) * 1000L)).build(),
+                    "iat claim is in the future");
+            assertIdTokenRefused(authenticator, validIdTokenClaims().notBeforeTime(new Date((NOW + 3600) * 1000L)).build(),
+                    "nbf claim is in the future");
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_validateIdTokenClaims_readsTheTokenAgainstTheSystemClock() {
+        ComponentUtil.register(new SystemHelper() {
+            @Override
+            public long getCurrentTimeAsLong() {
+                return NOW * 1000L;
+            }
+        }, "systemHelper");
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+            authenticator.validateIdTokenClaims(new TestAuthenticationResult(new TestAccount(), idToken(validIdTokenClaims().build())));
+            try {
+                authenticator.validateIdTokenClaims(new TestAuthenticationResult(new TestAccount(),
+                        idToken(validIdTokenClaims().expirationTime(new Date((NOW - 3600) * 1000L)).build())));
+                fail("expected SsoStateException");
+            } catch (final SsoStateException e) {
+                assertTrue(e.getMessage(), e.getMessage().contains("exp claim"));
+            }
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    private static String idToken(final JWTClaimsSet claims) {
+        return new PlainJWT(claims).serialize();
+    }
+
+    /** An authenticator that completes a callback with the given ID token and records the accounts it evicts. */
+    private EntraIdAuthenticator newCallbackAuthenticator(final String idToken, final List<IAccount> removed) {
+        ComponentUtil.register(new SystemHelper() {
+            @Override
+            public long getCurrentTimeAsLong() {
+                return NOW * 1000L;
+            }
+        }, "systemHelper");
+        return new EntraIdAuthenticator() {
+            @Override
+            protected StateData validateState(final HttpSession session, final String state) {
+                return new StateData("expected-nonce", NOW * 1000L);
+            }
+
+            @Override
+            protected IAuthenticationResult getAccessToken(final AuthorizationCode authorizationCode, final String currentUri) {
+                return new TestAuthenticationResult(new TestAccount(), idToken);
+            }
+
+            @Override
+            protected void removeAccount(final IAccount account) {
+                removed.add(account);
+            }
+        };
+    }
+
+    private MockletHttpServletRequest newCallbackRequest() {
+        final MockletHttpServletRequest request = getMockRequest();
+        request.setMethod("GET");
+        request.setParameter("code", "0.AXkAauthorizationcodevalue");
+        request.setParameter("state", "2b1f5c3e-0000-0000-0000-000000000000");
+        request.getSession();
+        return request;
+    }
+
+    @Test
+    public void test_processAuthenticationData_logsInWithAValidIdToken() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final List<IAccount> removed = new ArrayList<>();
+            final EntraIdAuthenticator authenticator = newCallbackAuthenticator(idToken(validIdTokenClaims().build()), removed);
+
+            assertTrue(authenticator.processAuthenticationData(newCallbackRequest()) instanceof EntraIdCredential);
+            assertTrue(removed.toString(), removed.isEmpty());
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_processAuthenticationData_refusesAnInvalidIdTokenAndEvictsItsAccount() {
+        // Each of these logged in while only the nonce was checked.
+        final List<JWTClaimsSet> refused = List.of(validIdTokenClaims().audience("22222222-2222-2222-2222-222222222222").build(),
+                validIdTokenClaims().issuer("https://login.microsoftonline.com/" + OTHER_TENANT_ID + "/v2.0")
+                        .claim("tid", OTHER_TENANT_ID)
+                        .build(),
+                validIdTokenClaims().expirationTime(new Date((NOW - 3600) * 1000L)).build());
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            for (final JWTClaimsSet claims : refused) {
+                final List<IAccount> removed = new ArrayList<>();
+                final EntraIdAuthenticator authenticator = newCallbackAuthenticator(idToken(claims), removed);
+                newCallbackRequest();
+                try {
+                    authenticator.getLoginCredential();
+                    fail("expected SsoStateException");
+                } catch (final SsoStateException e) {
+                    // SsoAction logs an SsoStateException as one WARN line with this message.
+                    assertTrue(e.getMessage(), e.getMessage().startsWith("The ID token was refused: "));
+                }
+                assertEquals(1, removed.size());
+            }
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_processAuthenticationData_evictsTheAccountOfANonceFailureToo() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final List<IAccount> removed = new ArrayList<>();
+            final EntraIdAuthenticator authenticator =
+                    newCallbackAuthenticator(idToken(validIdTokenClaims().claim("nonce", "some-other-nonce").build()), removed);
+            try {
+                authenticator.processAuthenticationData(newCallbackRequest());
+                fail("expected SsoStateException");
+            } catch (final SsoStateException e) {
+                assertEquals("could not validate nonce", e.getMessage());
+            }
+            assertEquals(1, removed.size());
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
+    public void test_processAuthenticationData_evictsTheAccountOfAnUnreadableIdToken() {
+        // A claim of the wrong type makes the whole token unparsable, which stays a fault with its stack trace.
+        final java.util.Base64.Encoder encoder = java.util.Base64.getUrlEncoder().withoutPadding();
+        final String stringExp = encoder.encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8)) + "."
+                + encoder.encodeToString("{\"nonce\":\"expected-nonce\",\"exp\":\"tomorrow\"}".getBytes(StandardCharsets.UTF_8)) + ".";
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final List<IAccount> removed = new ArrayList<>();
+            final EntraIdAuthenticator authenticator = newCallbackAuthenticator(stringExp, removed);
+            try {
+                authenticator.processAuthenticationData(newCallbackRequest());
+                fail("expected SsoLoginException");
+            } catch (final SsoStateException e) {
+                fail("an unreadable ID token must keep its cause: " + e);
+            } catch (final SsoLoginException e) {
+                assertNotNull(e.getCause());
+            }
+            assertEquals(1, removed.size());
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
     }
 
     @Test
