@@ -114,8 +114,9 @@ Graph is asked on a background thread after the login; until it has answered, or
 failed, the memberships are `PENDING` and the user is not written to the store: the session is saved
 without the user, and Fess logs a warning, once per node, that the session attribute holding the user is
 not shared between nodes, naming `PENDING` as the reason. The node that handled the login keeps the user
-and writes it to the store at the end of the next request of that session that reaches this node after
-the resolution has finished. Until then every other node sees the session as not logged in, so with
+and writes the session to the store as soon as the resolution has finished, whether it succeeded or
+failed, without waiting for another request of that session. Until then, for as long as the Microsoft
+Graph calls of the resolution take, every other node sees the session as not logged in, so with
 round-robin load balancing the first request after the login (the page the login redirects to) can land
 on another node and be served as anonymous. Configure session affinity (sticky sessions on the
 `JSESSIONID` cookie) on the load balancer so that the requests of a session reach the node that logged
