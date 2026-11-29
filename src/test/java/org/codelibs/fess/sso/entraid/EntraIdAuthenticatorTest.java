@@ -3934,7 +3934,7 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
         final EntraIdAuthenticator authenticator = new EntraIdAuthenticator() {
             @Override
             protected IAuthenticationResult getAccessToken(final AuthorizationCode authorizationCode, final String currentUri) {
-                return new TestAuthenticationResult(account, plainIdToken(nonce.get()));
+                return new TestAuthenticationResult(account, loginIdToken(nonce.get()));
             }
 
             @Override
@@ -3942,13 +3942,37 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
                 removed.add(account);
             }
         };
-        final MockletHttpServletRequest request = getMockRequest();
-        request.setMethod("GET");
-        final String url = authenticator.getAuthUrl(request);
-        nonce.set(URLDecoder.decode(url.replaceFirst("(?s).*&nonce=([^&]*).*", "$1"), StandardCharsets.UTF_8));
-        request.setParameter("state", URLDecoder.decode(url.replaceFirst("(?s).*[&?]state=([^&]*).*", "$1"), StandardCharsets.UTF_8));
-        request.setParameter("code", "authorization-code");
-        return authenticator.processAuthenticationData(request);
+        try {
+            setEntraIdConfig(LOGIN_CLIENT_ID, "secret-1", LOGIN_TENANT_ID);
+            final MockletHttpServletRequest request = getMockRequest();
+            request.setMethod("GET");
+            final String url = authenticator.getAuthUrl(request);
+            nonce.set(URLDecoder.decode(url.replaceFirst("(?s).*&nonce=([^&]*).*", "$1"), StandardCharsets.UTF_8));
+            request.setParameter("state", URLDecoder.decode(url.replaceFirst("(?s).*[&?]state=([^&]*).*", "$1"), StandardCharsets.UTF_8));
+            request.setParameter("code", "authorization-code");
+            return authenticator.processAuthenticationData(request);
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    private static final String LOGIN_CLIENT_ID = "11111111-1111-1111-1111-111111111111";
+
+    private static final String LOGIN_TENANT_ID = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+
+    /**
+     * Builds an unsigned ID token that Entra ID would issue to {@link #LOGIN_CLIENT_ID} for a user of
+     * {@link #LOGIN_TENANT_ID}: the given nonce, and an audience, issuer, tenant and expiry that a check of the ID
+     * token accepts.
+     */
+    private String loginIdToken(final String nonce) {
+        final long now = System.currentTimeMillis() / 1000L;
+        final java.util.Base64.Encoder encoder = java.util.Base64.getUrlEncoder().withoutPadding();
+        final String claims = "{\"nonce\":\"" + nonce + "\",\"aud\":\"" + LOGIN_CLIENT_ID + "\",\"tid\":\"" + LOGIN_TENANT_ID
+                + "\",\"iss\":\"https://login.microsoftonline.com/" + LOGIN_TENANT_ID + "/v2.0\",\"iat\":" + now + ",\"nbf\":" + now
+                + ",\"exp\":" + (now + 3600) + "}";
+        return encoder.encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8)) + "."
+                + encoder.encodeToString(claims.getBytes(StandardCharsets.UTF_8)) + ".";
     }
 
     /** Logs in with the given user name and checks that the login is refused for the character of the kind named by code. */
