@@ -101,13 +101,25 @@ Fess merges from every jar on the class path:
 
 When Fess keeps its HTTP sessions in OpenSearch (`FESS_SESSION_STORE=opensearch`), the plugin also
 registers the logged-in user and the state of the authorization requests with the session store, so a
-login started on one node can end on another and the user stays logged in on all of them. No token and
+login started on one node can end on another and a logged-in user is known to every node. No token and
 no client secret is stored. Run the same plugins on every node: the stored format depends on the
 registered classes, and a node with a different set does not read the sessions of the others. This needs
 the plugin 15.10 on every node. Adding or removing an SSO plugin changes that set, so it invalidates the
 stored sessions: users log in again. A user restored on another node keeps the memberships resolved at
 login but cannot call Microsoft Graph from there, because the tokens stay with the node that handled the
 login.
+
+A user is shared only once the resolution of their group and role memberships has finished. Microsoft
+Graph is asked on a background thread after the login; until it has answered, or the resolution has
+failed, the memberships are `PENDING` and the user is not written to the store: the session is saved
+without the user, and Fess logs a warning, once per node, that the session attribute holding the user is
+not shared between nodes, naming `PENDING` as the reason. The node that handled the login keeps the user
+and writes it to the store at the end of the next request of that session that reaches this node after
+the resolution has finished. Until then every other node sees the session as not logged in, so with
+round-robin load balancing the first request after the login (the page the login redirects to) can land
+on another node and be served as anonymous. Configure session affinity (sticky sessions on the
+`JSESSIONID` cookie) on the load balancer so that the requests of a session reach the node that logged
+it in; the store then lets another node take over the session when that node is gone.
 
 The `SsoAuthenticator` interface, `SsoManager`, `SsoAction` and the SSO section of the
 administration screen remain in Fess; only this authenticator, the credential it hands to
