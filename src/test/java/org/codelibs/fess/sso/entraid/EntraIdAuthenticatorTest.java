@@ -3718,6 +3718,72 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
     }
 
     /**
+     * A successful answer of the token endpoint whose ID token carries the given audience claim, as raw JSON.
+     */
+    private static String tokenResponseWithAudience(final String audienceJson) {
+        final java.util.Base64.Encoder encoder = java.util.Base64.getUrlEncoder().withoutPadding();
+        final String payload = "{\"aud\":" + audienceJson + ",\"iss\":\"https://login.microsoftonline.com/"
+                + "9d1e2c3b-4a5f-4b6c-8d7e-0f1a2b3c4d5e/v2.0\",\"tid\":\"9d1e2c3b-4a5f-4b6c-8d7e-0f1a2b3c4d5e\","
+                + "\"oid\":\"3f7a1c9e-0b52-4d18-9a6c-2e5b8d41f0aa\",\"preferred_username\":\"taro@contoso.onmicrosoft.com\","
+                + "\"exp\":4102444800}";
+        final String idToken = encoder.encodeToString("{\"alg\":\"none\"}".getBytes(StandardCharsets.UTF_8)) + "."
+                + encoder.encodeToString(payload.getBytes(StandardCharsets.UTF_8)) + ".";
+        final String clientInfo = encoder
+                .encodeToString("{\"uid\":\"3f7a1c9e-0b52-4d18-9a6c-2e5b8d41f0aa\",\"utid\":\"9d1e2c3b-4a5f-4b6c-8d7e-0f1a2b3c4d5e\"}"
+                        .getBytes(StandardCharsets.UTF_8));
+        return "{\"token_type\":\"Bearer\",\"access_token\":\"ACCESS-TOKEN-VALUE\",\"expires_in\":3600,\"id_token\":\"" + idToken
+                + "\",\"client_info\":\"" + clientInfo + "\",\"scope\":\"https://graph.microsoft.com/.default\"}";
+    }
+
+    @Test
+    public void test_getAccessToken_namesAnUnparsableIdTokenInOneLine() {
+        // MSAL4J 1.26.0 reads aud as a string and fails on an array with MsalJsonParsingException. The login is
+        // refused; SsoAction logs an SsoStateException as one line, so the cause has to be in the message, and the
+        // stack trace is left to DEBUG.
+        final EntraIdAuthenticator authenticator = authenticatorWithTokenEndpoint(
+                tokenEndpointAnswering(200, tokenResponseWithAudience("[\"11111111-1111-1111-1111-111111111111\",\"other-client\"]")));
+        final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdAuthenticator.class.getName(), Level.DEBUG);
+        try {
+            final SsoStateException e = org.junit.jupiter.api.Assertions.assertThrows(SsoStateException.class,
+                    () -> authenticator.getAccessToken(new AuthorizationCode("junk-code"), "http://localhost:8080/sso/"));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Failed to get a token: MSAL4J could not parse the ID token: "));
+            assertTrue(e.getMessage(), e.getMessage().contains("MsalJsonParsingException - "));
+            assertFalse(e.getMessage(), e.getMessage().matches(LINE_BREAK));
+            assertFalse(e.getMessage(), e.getMessage().contains("taro"));
+            assertFalse(e.getMessage(), e.getMessage().contains("ACCESS-TOKEN-VALUE"));
+            assertFalse(e.getMessage(), e.getMessage().contains("junk-code"));
+            assertTrue(EntraIdAuthenticator.findUnparsableIdToken(e) != null);
+
+            assertTrue(logs.warnings().isEmpty(), logs.warnings().toString());
+            assertTrue(logs.errors().isEmpty(), logs.errors().toString());
+            final List<org.apache.logging.log4j.core.LogEvent> debug = logs.eventsAt(Level.DEBUG)
+                    .stream()
+                    .filter(event -> event.getMessage().getFormattedMessage().startsWith("MSAL4J could not parse"))
+                    .toList();
+            assertEquals(1, debug.size());
+            assertNotNull(debug.get(0).getThrown());
+        } finally {
+            logs.detach();
+        }
+    }
+
+    @Test
+    public void test_getAccessToken_readsAnIdTokenWithOneAudience() {
+        // The same answer with aud as a string is read, so the test above fails on the array alone.
+        final EntraIdAuthenticator authenticator = authenticatorWithTokenEndpoint(
+                tokenEndpointAnswering(200, tokenResponseWithAudience("\"11111111-1111-1111-1111-111111111111\"")));
+        final IAuthenticationResult result = authenticator.getAccessToken(new AuthorizationCode("junk-code"), "http://localhost:8080/sso/");
+        assertEquals("ACCESS-TOKEN-VALUE", result.accessToken());
+    }
+
+    @Test
+    public void test_findUnparsableIdToken_matchesNothingElse() {
+        assertNull(EntraIdAuthenticator.findUnparsableIdToken(new com.microsoft.aad.msal4j.MsalServiceException("m", "invalid_json")));
+        assertNull(EntraIdAuthenticator.findUnparsableIdToken(new RuntimeException("MsalJsonParsingException")));
+        assertNull(EntraIdAuthenticator.findUnparsableIdToken(null));
+    }
+
+    /**
      * A token endpoint that answers the login's authorization code grant with tokens MSAL4J caches
      * for a new account, and hands every refresh token grant -- the silent renewal -- to
      * {@code renewal}. The access token is good for a minute: inside MSAL4J's five-minute expiry
