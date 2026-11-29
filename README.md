@@ -56,7 +56,7 @@ Then configure the application registered in Entra ID:
 Each key has a legacy `aad.*` spelling — `aad.tenant`, `aad.client.id` and so on — that is read
 when the `entraid.*` one holds no value.
 
-Four things are worth knowing before the first login:
+Five things are worth knowing before the first login:
 
 * **`entraid.state.ttl` has to be positive.** A state that expires immediately is dropped before
   the user can finish signing in at Microsoft, and the callback then reports only "could not
@@ -74,6 +74,12 @@ Four things are worth knowing before the first login:
 * **`User.Read` is not optional.** Memberships are read from `/me/memberOf`, which
   `Group.Read.All` does not authorize. Grant `User.Read` (and `GroupMember.Read.All`, or
   `Group.Read.All` / `Directory.Read.All`, for the parent-group walk) on the app registration.
+* **The user name is used exactly as Entra ID sends it.** One that contains a control character
+  (a line break, a TAB, `U+0085`, and the like, or `U+2028` / `U+2029`) or an invisible format
+  character (Unicode category `Cf`: `U+202E`, the zero-width space, `U+FEFF`, the soft
+  hyphen, the tag characters, and the like) is not rewritten: the login is refused, with one warning
+  that names the character and its position and not the value. The zero-width non-joiner and joiner
+  (`U+200C`, `U+200D`), which some scripts need to spell a word, are accepted.
 
 See the [Entra ID SSO documentation](https://fess.codelibs.org/stable/config/sso-entraid.html)
 for the app registration itself.
