@@ -25,11 +25,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -121,6 +123,18 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
      * replaced whole.
      */
     private static final Pattern UNSAFE_LOG_CHARS = Pattern.compile("[\\p{Cc}\\p{Cf}\\u2028\\u2029]+");
+
+    /**
+     * Clock skew allowed when the {@code exp}, {@code iat} and {@code nbf} claims of the ID token are
+     * compared with the current time, in seconds. The same as the OpenID Connect plugin's.
+     */
+    protected static final long CLOCK_SKEW_SECONDS = 300L;
+
+    /** A tenant ID: the GUID that the {@code tid} claim of an ID token carries. */
+    private static final Pattern TENANT_ID = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+
+    /** Leading and trailing slashes of the configured tenant, which {@link #getAuthorityUrl()} joins without doubling. */
+    private static final Pattern TENANT_SLASHES = Pattern.compile("^/+|/+$");
 
     // New configuration keys for Entra ID
     /** Configuration key for Entra ID state time-to-live. */
@@ -686,7 +700,16 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
         if (authResponse instanceof final AuthenticationSuccessResponse oidcResponse) {
             validateAuthRespMatchesCodeFlow(oidcResponse);
             final IAuthenticationResult authData = getAccessToken(oidcResponse.getAuthorizationCode(), getReplyUrl(request));
-            validateNonce(stateData, authData);
+            try {
+                validateNonce(stateData, authData);
+                validateIdTokenClaims(authData);
+            } catch (final SsoLoginException e) {
+                // The tokens were acquired for a login that is refused, so they leave the shared cache.
+                if (authData.account() != null) {
+                    removeAccount(authData.account());
+                }
+                throw e;
+            }
 
             final String unusable = describeControlCharacter(authData.account() != null ? authData.account().username() : null);
             if (unusable != null) {
@@ -859,6 +882,168 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
             // not a callback someone sent us.
             throw new SsoLoginException("could not validate nonce", e);
         }
+    }
+
+    /**
+     * Checks the claims of the ID token that OpenID Connect Core 3.1.3.7 requires even of a client
+     * that received the token directly from the token endpoint over TLS, and may therefore skip its
+     * signature: the issuer, the audience and the expiry. MSAL4J does not check any of them.
+     *
+     * <ul>
+     * <li>{@code aud} contains the configured client ID. A token with more than one audience has to
+     * carry an {@code azp} claim, and an {@code azp} claim has to be the client ID.</li>
+     * <li>{@code tid} is present, and {@code iss} is {@code https://<host>/<tid>/v2.0}: the v2.0
+     * issuer of the tenant that signed the user in. When {@code entraid.tenant} is a tenant ID (a
+     * GUID), {@code tid} also has to be that tenant. A tenant configured by a domain name, or as
+     * {@code common}, {@code organizations} or {@code consumers}, cannot be compared with the
+     * {@code tid} claim, which is always a GUID, so only the agreement of {@code iss} and
+     * {@code tid} is checked; the token endpoint of a tenant authority answers for that tenant
+     * alone. The host of {@code iss} is not compared with {@code entraid.authority}, because Entra
+     * ID issues under one host for every alias of an authority ({@code login.windows.net} and
+     * {@code login.microsoftonline.com} alike), and a sovereign cloud may issue under a host other
+     * than that of its authority.</li>
+     * <li>{@code exp} is present and not past, and {@code iat} and {@code nbf}, when present, are
+     * not in the future, each with a clock skew of {@link #CLOCK_SKEW_SECONDS}.</li>
+     * </ul>
+     *
+     * <p>A failure is an {@link SsoStateException}, so the login is refused with one warning that
+     * names the claim. The message carries no value of the token.
+     *
+     * @param authData The authentication result containing the ID token.
+     */
+    protected void validateIdTokenClaims(final IAuthenticationResult authData) {
+        final JWTClaimsSet claims;
+        try {
+            claims = JWTParser.parse(authData.idToken()).getJWTClaimsSet();
+        } catch (final Exception e) {
+            // Unreachable after validateNonce, which parses the same token, and a fault like there.
+            throw new SsoLoginException("could not read the ID token", e);
+        }
+        if (claims == null) {
+            throw new SsoLoginException("could not read the ID token");
+        }
+        validateIdTokenClaims(claims, ComponentUtil.getSystemHelper().getCurrentTimeAsLong() / 1000L);
+    }
+
+    /**
+     * Checks the claims of an ID token against the configuration and the current time; see
+     * {@link #validateIdTokenClaims(IAuthenticationResult)}.
+     *
+     * @param claims The claims of the ID token.
+     * @param nowSeconds The current time, in seconds since the epoch.
+     */
+    protected void validateIdTokenClaims(final JWTClaimsSet claims, final long nowSeconds) {
+        final String clientId = getClientId();
+        final List<String> audiences = claims.getAudience();
+        if (StringUtil.isBlank(clientId) || !audiences.contains(clientId)) {
+            throw refuseIdToken("its aud claim does not contain the configured client ID");
+        }
+        final Object azp = claims.getClaim("azp");
+        if (azp != null && !clientId.equals(azp)) {
+            throw refuseIdToken("its azp claim is not the configured client ID");
+        }
+        if (azp == null && audiences.size() > 1) {
+            throw refuseIdToken("it has several audiences but no azp claim");
+        }
+
+        if (!(claims.getClaim("tid") instanceof final String tid) || StringUtil.isBlank(tid) || tid.contains("/")) {
+            throw refuseIdToken("it has no valid tid claim");
+        }
+        if (!isIssuerOfTenant(claims.getClaim("iss"), tid)) {
+            throw refuseIdToken("its iss claim is not the v2.0 issuer of the tenant in its tid claim");
+        }
+        final String configuredTenant = getTenant();
+        final String tenant = configuredTenant == null ? StringUtil.EMPTY : TENANT_SLASHES.matcher(configuredTenant).replaceAll("");
+        if (TENANT_ID.matcher(tenant).matches() && !tenant.equalsIgnoreCase(tid)) {
+            throw refuseIdToken("its tid claim is not the tenant configured in " + ENTRAID_TENANT);
+        }
+
+        final Date exp = claims.getExpirationTime();
+        if (exp == null) {
+            throw refuseIdToken("it has no exp claim");
+        }
+        if (!(nowSeconds < exp.getTime() / 1000L + CLOCK_SKEW_SECONDS)) {
+            throw refuseIdToken("its exp claim is in the past (allowed clock skew " + CLOCK_SKEW_SECONDS + "s)");
+        }
+        final Date iat = claims.getIssueTime();
+        if (iat != null && iat.getTime() / 1000L > nowSeconds + CLOCK_SKEW_SECONDS) {
+            throw refuseIdToken("its iat claim is in the future (allowed clock skew " + CLOCK_SKEW_SECONDS + "s)");
+        }
+        final Date nbf = claims.getNotBeforeTime();
+        if (nbf != null && nbf.getTime() / 1000L > nowSeconds + CLOCK_SKEW_SECONDS) {
+            throw refuseIdToken("its nbf claim is in the future (allowed clock skew " + CLOCK_SKEW_SECONDS + "s)");
+        }
+    }
+
+    private static boolean isIssuerOfTenant(final Object iss, final String tid) {
+        if (!(iss instanceof final String issuer)) {
+            return false;
+        }
+        try {
+            final URI uri = new URI(issuer);
+            return "https".equals(uri.getScheme()) && StringUtil.isNotEmpty(uri.getHost()) && uri.getRawUserInfo() == null
+                    && uri.getRawQuery() == null && uri.getRawFragment() == null && ("/" + tid + "/v2.0").equals(uri.getRawPath());
+        } catch (final URISyntaxException e) {
+            return false;
+        }
+    }
+
+    private static SsoStateException refuseIdToken(final String reason) {
+        return new SsoStateException("The ID token was refused: " + reason + ".");
+    }
+
+    /**
+     * Checks the result of a silent renewal before it replaces the one a user holds, and answers why it is refused.
+     *
+     * <p>The result has to be of the account the session logged in with: the same home account id (the object id and
+     * the tenant of the user) and the same user name, which is the Fess user name. That holds for every result, so the
+     * user name of a session cannot change at a renewal.</p>
+     *
+     * <p>A result that MSAL4J received from the token endpoint carries a new ID token, which is checked like the one of
+     * the login: its {@code oid} claim is the object id the session holds, and its claims pass
+     * {@link #validateIdTokenClaims(JWTClaimsSet, long)}. There is no nonce to check: a renewal sends none. A result
+     * that MSAL4J took from its cache carries the ID token it received before, which was checked then, and whose
+     * {@code exp} may lie before that of the access token it comes with, so its claims are not checked again.</p>
+     *
+     * @param user The user whose tokens were renewed, still holding the result of the login or of the last renewal.
+     * @param renewed The result of the silent renewal, with an account.
+     * @return null if the result may replace the one the user holds, or why it may not, which carries no value of the
+     *         tokens.
+     */
+    protected String checkRenewedIdToken(final EntraIdUser user, final IAuthenticationResult renewed) {
+        final IAccount current = user.getAuthenticationResult().account();
+        final IAccount account = renewed.account();
+        if (!Objects.equals(current.homeAccountId(), account.homeAccountId())) {
+            return "The renewed tokens are of another account than the one the session logged in with.";
+        }
+        if (!Objects.equals(current.username(), account.username())) {
+            return "The user name of the renewed tokens is not the one the session logged in with.";
+        }
+        if (renewed.metadata() == null || renewed.metadata().tokenSource() != com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER) {
+            return null;
+        }
+        final JWTClaimsSet claims;
+        try {
+            claims = JWTParser.parse(renewed.idToken()).getJWTClaimsSet();
+        } catch (final Exception e) {
+            return "The renewed ID token could not be read.";
+        }
+        if (claims == null) {
+            return "The renewed ID token could not be read.";
+        }
+        // The object id is read from the field when the user knows it, so that a user restored without one does not
+        // log the warning of getObjectId about an ID token it never held.
+        final String objectId =
+                user.objectId != null || user.getAuthenticationResult().idToken() == null ? user.objectId : user.getObjectId();
+        if (objectId != null && !objectId.equals(claims.getClaim("oid"))) {
+            return "The oid claim of the renewed ID token is not the object id the session logged in with.";
+        }
+        try {
+            validateIdTokenClaims(claims, ComponentUtil.getSystemHelper().getCurrentTimeAsLong() / 1000L);
+        } catch (final SsoStateException e) {
+            return e.getMessage();
+        }
+        return null;
     }
 
     /**
