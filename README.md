@@ -25,8 +25,10 @@ contributes are read when the DI container is built.
 ## Configuration
 
 Set these on the General page of the administration screen, or write them to
-`app/WEB-INF/conf/system.properties`. A `-Dfess.system.<key>=...` on the JVM command line also
-works, but only for a key the file does not hold: the file wins over the system property.
+`app/WEB-INF/conf/system.properties`. A `-Dfess.system.<key>=...` on the JVM command line, or,
+from Fess 15.10, the environment variable `FESS_SYSTEM_<KEY>` (`entraid.client.secret` is
+`FESS_SYSTEM_ENTRAID_CLIENT_SECRET`), also works, but only for a key the file does not hold: the
+file wins over both. Give a secret by the variable: an option is visible in the process list.
 None of these are `fess_config.properties` keys.
 
 First select this authenticator:
