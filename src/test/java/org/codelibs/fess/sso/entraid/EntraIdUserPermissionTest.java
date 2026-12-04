@@ -1039,6 +1039,29 @@ public class EntraIdUserPermissionTest extends UnitFessTestCase {
     }
 
     @Test
+    public void test_takeResolutionOf_leavesAnotherLoginOfTheSameAccountAlone() {
+        registerSessionStore();
+        try {
+            final EntraIdUser user = newUser();
+            resolvingAuthenticator("resolved-group", true).updateMemberOf(user);
+            // a second login of the account, whose memberships are still being resolved, and one whose resolution failed
+            final EntraIdUser pending = newUser();
+            final EntraIdUser failed = newUser();
+            failed.setPermissionState(PermissionState.FAILED);
+
+            assertFalse(pending.takeResolutionOf(user));
+            assertFalse(failed.takeResolutionOf(user));
+
+            assertEquals(PermissionState.PENDING, pending.getPermissionState());
+            assertEquals(PermissionState.FAILED, failed.getPermissionState());
+            assertFalse(Arrays.asList(pending.getGroupNames()).contains("resolved-group"));
+            assertFalse(Arrays.asList(failed.getGroupNames()).contains("resolved-group"));
+        } finally {
+            unregisterSessionStore();
+        }
+    }
+
+    @Test
     public void test_takeResolutionOf_takesNothingFromAUserThatIsStillPending() {
         final EntraIdUser pending = newUser();
         final EntraIdUser copy = restoredUser("taro@contoso.onmicrosoft.com", "home-account-id", PermissionState.FAILED, "old-group");
