@@ -415,6 +415,13 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
     protected final Map<String, IAccount> cachedAccounts = new LinkedHashMap<>(16, 0.75f, true);
 
     /**
+     * The access token of the last renewal of an account that was refused for what its ID token says, by home account
+     * id. The shared token cache keeps that token and hands it to the other login sessions of the account, which do not
+     * check the claims of a result from the cache. An entry leaves with the account, see {@link #removeAccount}.
+     */
+    protected final Map<String, String> refusedRenewals = new ConcurrentHashMap<>();
+
+    /**
      * Maximum number of accounts kept in the shared application's token cache.
      *
      * <p>MSAL4J's {@code TokenCache} is five plain maps with no size bound and no expiry, and
@@ -1008,7 +1015,9 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
      * the login: its {@code oid} claim is the object id the session holds, and its claims pass
      * {@link #validateIdTokenClaims(JWTClaimsSet, long)}. There is no nonce to check: a renewal sends none. A result
      * that MSAL4J took from its cache carries the ID token it received before, which was checked then, and whose
-     * {@code exp} may lie before that of the access token it comes with, so its claims are not checked again.</p>
+     * {@code exp} may lie before that of the access token it comes with, so its claims are not checked again. A result
+     * from the cache whose access token was refused for another login session of the account is refused too, so that
+     * those sessions end as well.</p>
      *
      * @param user The user whose tokens were renewed, still holding the result of the login or of the last renewal.
      * @param renewed The result of the silent renewal, with an account.
@@ -1024,9 +1033,29 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
         if (!Objects.equals(current.username(), account.username())) {
             return "The user name of the renewed tokens is not the one the session logged in with.";
         }
+        final String homeAccountId = account.homeAccountId();
+        if (homeAccountId != null && renewed.accessToken() != null && renewed.accessToken().equals(refusedRenewals.get(homeAccountId))) {
+            return "The renewed tokens were refused for another login session of the account.";
+        }
         if (renewed.metadata() == null || renewed.metadata().tokenSource() != com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER) {
             return null;
         }
+        final String refusal = checkRenewedIdTokenClaims(user, renewed);
+        if (refusal != null && homeAccountId != null && renewed.accessToken() != null) {
+            refusedRenewals.put(homeAccountId, renewed.accessToken());
+        }
+        return refusal;
+    }
+
+    /**
+     * Checks the claims of the ID token of a renewal that MSAL4J received from the token endpoint, see
+     * {@link #checkRenewedIdToken(EntraIdUser, IAuthenticationResult)}.
+     *
+     * @param user The user whose tokens were renewed.
+     * @param renewed The result of the silent renewal.
+     * @return null if the claims are accepted, or why they are not, which carries no value of the tokens.
+     */
+    private String checkRenewedIdTokenClaims(final EntraIdUser user, final IAuthenticationResult renewed) {
         final JWTClaimsSet claims;
         try {
             claims = JWTParser.parse(renewed.idToken()).getJWTClaimsSet();
@@ -2640,6 +2669,9 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
         // and a logout has to take it out whether or not MSAL4J manages to prune its own cache.
         synchronized (cachedAccounts) {
             cachedAccounts.remove(account.homeAccountId());
+        }
+        if (account.homeAccountId() != null) {
+            refusedRenewals.remove(account.homeAccountId());
         }
         try {
             getClientApplication().removeAccount(account).join();

@@ -3114,6 +3114,44 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
     }
 
     @Test
+    public void test_refresh_endsTheOtherSessionsThatGetTheRefusedTokensFromTheCache() {
+        try {
+            setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
+            final String expired = idToken(renewedIdTokenClaims().expirationTime(new Date((NOW - 3600) * 1000L)).build());
+            final AtomicReference<IAuthenticationResult> renewal = new AtomicReference<>(
+                    renewalResult(new TestAccount(), expired, com.microsoft.aad.msal4j.TokenSource.IDENTITY_PROVIDER));
+            final AtomicInteger scheduled = new AtomicInteger();
+            final EntraIdUser first = userRenewingTo(renewal.get(), new AtomicInteger(), scheduled);
+            final EntraIdAuthenticator authenticator = new EntraIdAuthenticator() {
+                @Override
+                public void scheduleUpdateMemberOf(final EntraIdUser user) {
+                    scheduled.incrementAndGet();
+                }
+
+                @Override
+                public IAuthenticationResult refreshTokenSilently(final EntraIdUser user) {
+                    return renewal.get();
+                }
+            };
+            ComponentUtil.register(authenticator, EntraIdAuthenticator.class.getCanonicalName());
+            final EntraIdUser second = new EntraIdCredential(first.getAuthenticationResult()).getUser();
+            scheduled.set(0);
+
+            first.refresh();
+            // the shared cache answers the other session with the tokens the first one refused
+            renewal.set(renewalResult(new TestAccount(), expired, com.microsoft.aad.msal4j.TokenSource.CACHE));
+            second.refresh();
+
+            assertTrue(first.isExpired());
+            assertTrue(second.isExpired());
+            assertSame(first.getAuthenticationResult(), second.getAuthenticationResult());
+            assertEquals(0, scheduled.get());
+        } finally {
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
     public void test_refresh_endsTheSessionWhenTheRenewedIdTokenIsRefused() {
         // The checks of the login, without the nonce, which a renewal does not send.
         final List<JWTClaimsSet> refused = List.of(renewedIdTokenClaims().audience("22222222-2222-2222-2222-222222222222").build(),
