@@ -589,8 +589,9 @@ public class EntraIdCredential implements LoginCredential, FessCredential {
          * <p>The resolution writes into the instance that scheduled it. When another request of the session refreshed
          * the session from the store in the meantime, the session holds a restored copy instead. The copy is the same
          * account (same user name and home account id), so it takes the groups, the roles, whether the account is a
-         * member, and the state. Only a copy that is still {@code PENDING}, or that holds {@code FAILED} where this
-         * result is {@code RESOLVED}, takes it. A copy that already took this result (it holds the same arrays) matches
+         * member, and the state. Only a restored copy, which holds no access token, takes it, and only when it is still
+         * {@code PENDING}, or holds {@code FAILED} where this result is {@code RESOLVED}. Another login of the same
+         * account on this node is not a copy. A copy that already took this result (it holds the same arrays) matches
          * again; one that settled by itself with an equal result does not.</p>
          *
          * @param resolved The user whose resolution ended with {@code RESOLVED} or {@code FAILED}.
@@ -600,6 +601,11 @@ public class EntraIdCredential implements LoginCredential, FessCredential {
         public boolean takeResolutionOf(final EntraIdUser resolved) {
             if (this == resolved) {
                 return true;
+            }
+            // Only a restored copy takes the result of another instance: it holds no access token. A user with one was
+            // logged in on this node and resolves its own memberships, also when it is the same account.
+            if (authResult.accessToken() != null) {
+                return false;
             }
             // The state first, then the memberships: the resolution writes the memberships before the state, so a
             // state that is seen here comes with its memberships.
