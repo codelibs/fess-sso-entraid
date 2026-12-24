@@ -138,6 +138,12 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
     /** Leading and trailing slashes of the configured tenant, which {@link #getAuthorityUrl()} joins without doubling. */
     private static final Pattern TENANT_SLASHES = Pattern.compile("^/+|/+$");
 
+    /** The values of {@code entraid.tenant} that name no single tenant, so that logins are not limited to one. */
+    private static final Set<String> MULTI_TENANT_AUTHORITIES = Set.of("common", "organizations", "consumers");
+
+    /** Set once the log has said that {@code entraid.tenant} names no single tenant. */
+    private final AtomicBoolean multiTenantLogged = new AtomicBoolean();
+
     // New configuration keys for Entra ID
     /** Configuration key for Entra ID state time-to-live. */
     protected static final String ENTRAID_STATE_TTL = "entraid.state.ttl";
@@ -910,7 +916,8 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
      * {@code common}, {@code organizations} or {@code consumers}, cannot be compared with the
      * {@code tid} claim, which is always a GUID, so only the agreement of {@code iss} and
      * {@code tid} is checked; the token endpoint of a tenant authority answers for that tenant
-     * alone. The host of {@code iss} is not compared with {@code entraid.authority}, because Entra
+     * alone, and the log says once per authenticator when one of the three words is configured.
+     * The host of {@code iss} is not compared with {@code entraid.authority}, because Entra
      * ID issues under one host for every alias of an authority ({@code login.windows.net} and
      * {@code login.microsoftonline.com} alike), and a sovereign cloud may issue under a host other
      * than that of its authority.</li>
@@ -968,6 +975,11 @@ public class EntraIdAuthenticator implements SsoAuthenticator {
         final String tenant = configuredTenant == null ? StringUtil.EMPTY : TENANT_SLASHES.matcher(configuredTenant).replaceAll("");
         if (TENANT_ID.matcher(tenant).matches() && !tenant.equalsIgnoreCase(tid)) {
             throw refuseIdToken("its tid claim is not the tenant configured in " + ENTRAID_TENANT);
+        }
+        if (MULTI_TENANT_AUTHORITIES.contains(tenant.toLowerCase(Locale.ROOT)) && multiTenantLogged.compareAndSet(false, true)) {
+            logger.warn("{} is {}, which names no single tenant, so Fess does not limit logins to the accounts of your tenant; only the"
+                    + " supported account types of the app registration do. Set it to the ID of your tenant to accept only its accounts.",
+                    ENTRAID_TENANT, tenant);
         }
 
         final Date exp = claims.getExpirationTime();

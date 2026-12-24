@@ -43,7 +43,7 @@ Then configure the application registered in Entra ID:
 
 | Key | Value |
 | --- | --- |
-| `entraid.tenant` | the tenant, for example `contoso.onmicrosoft.com` (required); with the tenant ID (a GUID), the `tid` claim of every ID token has to be that tenant |
+| `entraid.tenant` | the tenant, for example `contoso.onmicrosoft.com` (required); with the tenant ID (a GUID), the `tid` claim of every ID token has to be that tenant. `common`, `organizations` and `consumers` name no single tenant, so Fess does not limit logins to your tenant; a warning says so once per start |
 | `entraid.client.id` | the application (client) ID (required) |
 | `entraid.client.secret` | the client secret value (required) |
 | `entraid.reply.url` | the redirect URI; the request URL is used when blank |
@@ -58,7 +58,7 @@ Then configure the application registered in Entra ID:
 Each key has a legacy `aad.*` spelling — `aad.tenant`, `aad.client.id` and so on — that is read
 when the `entraid.*` one holds no value.
 
-Five things are worth knowing before the first login:
+Six things are worth knowing before the first login:
 
 * **`entraid.state.ttl` has to be positive.** A state that expires immediately is dropped before
   the user can finish signing in at Microsoft, and the callback then reports only "could not
@@ -82,6 +82,11 @@ Five things are worth knowing before the first login:
   hyphen, the tag characters, and the like) is not rewritten: the login is refused, with one warning
   that names the character and its position and not the value. The zero-width non-joiner and joiner
   (`U+200C`, `U+200D`), which some scripts need to spell a word, are accepted.
+* **A group's mail address also grants its local part.** With the default
+  `entraid.permission.fields=mail` and `entraid.use.ds=true`, the local part of the address becomes a
+  permission. Whoever creates a Microsoft 365 group chooses that address, so it can equal the name of
+  another group in a document ACL. Restrict who can create groups in the tenant, or set
+  `entraid.use.ds=false`, which also drops the local part of the user's name.
 
 See the [Entra ID SSO documentation](https://fess.codelibs.org/stable/config/sso-entraid.html)
 for the app registration itself.
