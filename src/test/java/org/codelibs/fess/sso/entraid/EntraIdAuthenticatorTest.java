@@ -2717,6 +2717,31 @@ public class EntraIdAuthenticatorTest extends UnitFessTestCase {
     }
 
     @Test
+    public void test_validateIdTokenClaims_warnsOnceWhenTheTenantIsNoSingleTenant() {
+        final LogCapturingAppender logs = LogCapturingAppender.attach(EntraIdAuthenticator.class);
+        try {
+            int expected = 0;
+            for (final String tenant : List.of("common", "organizations", "consumers", "Common", "/organizations/")) {
+                setEntraIdConfig(CLIENT_ID, "secret-1", tenant);
+                final EntraIdAuthenticator authenticator = new EntraIdAuthenticator();
+                authenticator.validateIdTokenClaims(validIdTokenClaims().build(), NOW);
+                authenticator.validateIdTokenClaims(validIdTokenClaims().build(), NOW);
+                expected++;
+                assertEquals(tenant, expected, logs.warnings().size());
+                assertTrue(tenant, logs.warnings().get(expected - 1).contains("entraid.tenant"));
+            }
+            for (final String tenant : List.of(TENANT_ID, "contoso.onmicrosoft.com", "common.example.com")) {
+                setEntraIdConfig(CLIENT_ID, "secret-1", tenant);
+                new EntraIdAuthenticator().validateIdTokenClaims(validIdTokenClaims().build(), NOW);
+                assertEquals(tenant, expected, logs.warnings().size());
+            }
+        } finally {
+            logs.detach();
+            setEntraIdConfig("", "", "");
+        }
+    }
+
+    @Test
     public void test_validateIdTokenClaims_acceptsSeveralAudiencesWithTheClientAsAuthorizedParty() {
         try {
             setEntraIdConfig(CLIENT_ID, "secret-1", TENANT_ID);
