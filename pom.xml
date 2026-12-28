@@ -19,8 +19,8 @@
 		<relativePath />
 	</parent>
 	<properties>
-		<msal4j.version>1.26.0</msal4j.version>
-		<oauth2.oidc.sdk.version>11.38.2</oauth2.oidc.sdk.version>
+		<msal4j.version>1.26.1</msal4j.version>
+		<oauth2.oidc.sdk.version>11.39.1</oauth2.oidc.sdk.version>
 	</properties>
 	<build>
 		<plugins>
